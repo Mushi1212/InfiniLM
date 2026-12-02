@@ -449,7 +449,8 @@ InferEngine::Input::to_model_input(
         sample_all_positions};
     input.logical_kv_upper_bound = logical_kv_upper_bound;
     input.audio_features = to_device_vec(audio_features);
-    input.audio_bound = to_device_vec(audio_bound);
+    // audio_bound 仅在 CPU 控制面读取起止 token 区间索引，无需无意义 H2D 搬运
+    input.audio_bound = audio_bound;
     input.audio_req_ids = audio_req_ids;
 
     auto &attn_metadata = forward_context.attn_metadata;

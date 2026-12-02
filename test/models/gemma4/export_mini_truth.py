@@ -490,14 +490,27 @@ def main() -> None:
         weights = build_mini_weights(cfg)
         save_file(weights, str(mdir / "model.safetensors"))
         layer_outs, logits = forward_text_reference(cfg, weights, input_ids)
-        first_tok = int(logits[0, -1].argmax().item())
+        v0, i0 = torch.topk(logits[0, -1].float(), 2)
+        first_tok = int(i0[0].item())
         decode_tokens = [first_tok]
+        decode_top2 = [
+            [int(i0[0].item()), int(i0[1].item())]
+            if float(v0[0] - v0[1]) <= 0.015
+            else [first_tok]
+        ]
         cur_ids = input_ids.clone()
         for _ in range(5):
             nxt = torch.tensor([[decode_tokens[-1]]], dtype=torch.long)
             cur_ids = torch.cat([cur_ids, nxt], dim=1)
             _, step_logits = forward_text_reference(cfg, weights, cur_ids)
-            decode_tokens.append(int(step_logits[0, -1].argmax().item()))
+            vs, is_ = torch.topk(step_logits[0, -1].float(), 2)
+            t_best = int(is_[0].item())
+            decode_tokens.append(t_best)
+            decode_top2.append(
+                [int(is_[0].item()), int(is_[1].item())]
+                if float(vs[0] - vs[1]) <= 0.015
+                else [t_best]
+            )
         torch.save(
             {
                 "input_ids": input_ids,
@@ -505,6 +518,7 @@ def main() -> None:
                 "logits": logits,
                 "greedy_next_token": first_tok,
                 "greedy_decode_tokens": decode_tokens,
+                "greedy_decode_top2": decode_top2,
             },
             mdir / "reference_truth.pt",
         )

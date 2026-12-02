@@ -72,27 +72,19 @@ def main() -> None:
     from infinilm.cache import StaticKVCacheConfig
     from infinilm.distributed import DistConfig
     from infinilm.infer_engine import InferEngine
-    from transformers import AutoTokenizer
+    from tokenizers import Tokenizer
 
     t0 = time.perf_counter()
-    tokenizer = AutoTokenizer.from_pretrained(str(args.model_path))
-    if not args.no_chat_template and hasattr(tokenizer, "apply_chat_template"):
-        messages = [{"role": "user", "content": args.prompt}]
-        prompt_text = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-        input_ids_list = tokenizer.encode(prompt_text, add_special_tokens=False)
+    tokenizer = Tokenizer.from_file(str(args.model_path / "tokenizer.json"))
+    if not args.no_chat_template:
+        prompt_text = f"<|turn>user\n{args.prompt}<turn|>\n<|turn>model\n"
+        input_ids_list = tokenizer.encode(prompt_text, add_special_tokens=True).ids
     else:
-        input_ids_list = tokenizer.encode(args.prompt, add_special_tokens=True)
+        input_ids_list = tokenizer.encode(args.prompt, add_special_tokens=True).ids
 
-    eos_ids = set()
-    if tokenizer.eos_token_id is not None:
-        if isinstance(tokenizer.eos_token_id, int):
-            eos_ids.add(tokenizer.eos_token_id)
-        else:
-            eos_ids.update(int(x) for x in tokenizer.eos_token_id)
-    for tok_str in ("<end_of_turn>", "<eos>"):
-        tid = tokenizer.convert_tokens_to_ids(tok_str)
+    eos_ids: set[int] = set()
+    for tok_str in ("<end_of_turn>", "<eos>", "<turn|>"):
+        tid = tokenizer.token_to_id(tok_str)
         if isinstance(tid, int) and tid >= 0:
             eos_ids.add(tid)
 
