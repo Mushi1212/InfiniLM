@@ -26,6 +26,9 @@ std::unordered_set<std::string> expected_text_weight_keys(const Gemma4Config &cf
 
     keys.insert("model.language_model.embed_tokens.weight");
     keys.insert("model.language_model.norm.weight");
+    if (!tc.tie_word_embeddings) {
+        keys.insert("lm_head.weight");
+    }
 
     if (tc.hidden_size_per_layer_input > 0) {
         keys.insert("model.language_model.embed_tokens_per_layer.weight");

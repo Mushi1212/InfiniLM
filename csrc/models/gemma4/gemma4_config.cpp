@@ -146,6 +146,8 @@ Gemma4Config Gemma4Config::from_model_config(const std::shared_ptr<infinilm::con
         out.audio.attention_logit_cap = ac.value("attention_logit_cap", 50.0);
         out.audio.residual_weight = ac.value("residual_weight", 0.5);
         out.audio.rms_norm_eps = ac.value("rms_norm_eps", 1e-6);
+        out.audio.gradient_clipping = ac.value("gradient_clipping", 10000000000.0);
+        out.audio.attention_invalid_logits_value = ac.value("attention_invalid_logits_value", -1000000000.0);
         out.audio.use_clipped_linears = ac.value("use_clipped_linears", true);
     }
 

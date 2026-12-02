@@ -50,9 +50,7 @@ def _load_wav_bytes(audio_data: bytes):
 
 
 def _load_audio(audio_url):
-    """加载本地路径、预解码元组或 data:audio base64 音频输入。"""
-    import torchaudio
-
+    """加载本地路径、预解码元组/数组或 data:audio base64 音频输入。"""
     if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
         try:
             header, encoded = audio_url.split(",", 1)
@@ -67,12 +65,30 @@ def _load_audio(audio_url):
         audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
         if audio_data[:4] == b"RIFF":
             return _load_wav_bytes(audio_data), audio_id
+        import torchaudio
+
         fmt = header.split(";", 1)[0].split("/", 1)[-1] or None
         waveform, sample_rate = torchaudio.load(BytesIO(audio_data), format=fmt)
         return (waveform, sample_rate), audio_id
 
     if isinstance(audio_url, tuple) and len(audio_url) == 2:
         return audio_url, f"preloaded_audio:{id(audio_url)}"
+
+    if not isinstance(audio_url, str):
+        import torch
+
+        return (
+            torch.as_tensor(audio_url, dtype=torch.float32),
+            16000,
+        ), f"preloaded_audio:{id(audio_url)}"
+
+    with open(audio_url, "rb") as f:
+        head = f.read(4)
+    if head == b"RIFF":
+        with open(audio_url, "rb") as f:
+            return _load_wav_bytes(f.read()), audio_url
+
+    import torchaudio
 
     waveform, sample_rate = torchaudio.load(audio_url)
     return (waveform, sample_rate), audio_url

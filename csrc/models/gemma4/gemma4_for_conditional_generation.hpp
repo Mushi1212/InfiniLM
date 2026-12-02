@@ -4,6 +4,7 @@
 
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "../infinilm_model.hpp"
+#include "gemma4_attention.hpp"
 #include "gemma4_audio.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_text.hpp"
@@ -12,7 +13,7 @@
 
 namespace infinilm::models::gemma4 {
 
-// 多模态顶层容器：对应权重前缀 model.*（组合 language_model、vision_tower、audio_tower）
+// 多模态顶层容器：对应权重前缀 model.*（组合 language_model、vision_tower、embed_vision、audio_tower、embed_audio）
 class Gemma4Model : public infinilm::weights::ModelWeights {
 public:
     Gemma4Model(infinilm::runtime::Runtime &runtime,
@@ -29,10 +30,12 @@ private:
     Gemma4Config cfg_;
     std::shared_ptr<Gemma4TextModel> language_model_;
     std::shared_ptr<Gemma4VisionModel> vision_tower_;
+    std::shared_ptr<Gemma4MultimodalEmbedder> embed_vision_;
     std::shared_ptr<Gemma4AudioModel> audio_tower_;
+    std::shared_ptr<Gemma4MultimodalEmbedder> embed_audio_;
 };
 
-// 条件生成入口：实现 InfinilmModel::forward（含 tied lm_head）与异构分层 reset_cache
+// 条件生成入口：实现 InfinilmModel::forward（含 tied lm_head 与 FP32 softcapping）与异构分层 reset_cache
 class Gemma4ForConditionalGeneration : public InfinilmModel {
 public:
     Gemma4ForConditionalGeneration(infinilm::runtime::Runtime &runtime,
@@ -51,9 +54,8 @@ public:
 private:
     Gemma4Config cfg_;
     std::shared_ptr<Gemma4Model> model_;
-    infinilm::runtime::Tensor softcap_inv_2_buf_; // 2.0 / cap
-    infinilm::runtime::Tensor softcap_2_buf_;     // 2.0 * cap
-    infinilm::runtime::Tensor softcap_neg_buf_;   // -cap
+    infinilm::runtime::Tensor softcap_inv_f32_buf_; // 1.0 / cap (FP32)
+    infinilm::runtime::Tensor softcap_f32_buf_;     // cap (FP32)
 };
 
 } // namespace infinilm::models::gemma4

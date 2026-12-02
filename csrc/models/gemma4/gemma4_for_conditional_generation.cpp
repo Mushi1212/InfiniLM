@@ -1,14 +1,74 @@
 #include "gemma4_for_conditional_generation.hpp"
+#include "../../execution/submit.hpp"
 #include "../../global_state/global_state.hpp"
 #include "../models_registry.hpp"
-#include "gemma4_attention.hpp"
+#include <base/copy.h>
+#include <cstring>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace infinilm::models::gemma4 {
 
+using infinilm::execution::RecordingPolicy;
 using infinilm::runtime::DataType;
+using infinilm::runtime::Device;
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
+
+namespace {
+
+// 控制面读取 int64/int32 整数张量（用于占位符边界与 token ID 扫描，严禁用于浮点张量计算）
+std::vector<int64_t> read_int_tensor_host(Runtime &runtime, const Tensor &t) {
+    const size_t n = t->numel();
+    std::vector<int64_t> out(n, 0);
+    if (n == 0) {
+        return out;
+    }
+    if (t->dtype() == DataType::kInt64) {
+        if (t->device().type() == Device::Type::kCpu) {
+            std::memcpy(out.data(), t->data(), n * sizeof(int64_t));
+        } else {
+            runtime.memcpyD2H(out.data(), t->data(), n * sizeof(int64_t));
+            runtime.syncStream();
+        }
+        return out;
+    }
+    if (t->dtype() == DataType::kInt32) {
+        std::vector<int32_t> tmp(n, 0);
+        if (t->device().type() == Device::Type::kCpu) {
+            std::memcpy(tmp.data(), t->data(), n * sizeof(int32_t));
+        } else {
+            runtime.memcpyD2H(tmp.data(), t->data(), n * sizeof(int32_t));
+            runtime.syncStream();
+        }
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = static_cast<int64_t>(tmp[i]);
+        }
+        return out;
+    }
+    throw std::invalid_argument("Gemma4Model: expected int32/int64 tensor for control-plane metadata");
+}
+
+std::vector<std::pair<size_t, size_t>> find_contiguous_spans(
+    const std::vector<int64_t> &ids, size_t row_offset, size_t seq_len, int64_t target_id) {
+    std::vector<std::pair<size_t, size_t>> spans;
+    size_t i = 0;
+    while (i < seq_len) {
+        if (ids[row_offset + i] == target_id) {
+            const size_t st = i;
+            while (i < seq_len && ids[row_offset + i] == target_id) {
+                ++i;
+            }
+            spans.emplace_back(st, i);
+        } else {
+            ++i;
+        }
+    }
+    return spans;
+}
+
+} // namespace
 
 Gemma4Model::Gemma4Model(Runtime &runtime,
                          const Gemma4Config &cfg,
@@ -19,18 +79,177 @@ Gemma4Model::Gemma4Model(Runtime &runtime,
         "language_model",
         std::make_shared<Gemma4TextModel>(runtime, cfg.text, dtype, rank));
     if (cfg.vision.enabled) {
-        vision_tower_ = std::make_shared<Gemma4VisionModel>(
-            runtime, cfg.vision, cfg.text.hidden_size, dtype, rank);
+        vision_tower_ = bind_child(
+            "vision_tower",
+            std::make_shared<Gemma4VisionModel>(
+                runtime, cfg.vision, cfg.text.hidden_size, dtype, rank));
+        embed_vision_ = bind_child(
+            "embed_vision",
+            std::make_shared<Gemma4MultimodalEmbedder>(
+                runtime, cfg.vision.hidden_size, cfg.text.hidden_size, cfg.vision.rms_norm_eps, dtype));
     }
     if (cfg.audio.enabled) {
-        audio_tower_ = std::make_shared<Gemma4AudioModel>(
-            runtime, cfg.audio, cfg.text.hidden_size, dtype, rank);
+        audio_tower_ = bind_child(
+            "audio_tower",
+            std::make_shared<Gemma4AudioModel>(
+                runtime, cfg.audio, cfg.text.hidden_size, dtype, rank));
+        embed_audio_ = bind_child(
+            "embed_audio",
+            std::make_shared<Gemma4MultimodalEmbedder>(
+                runtime, cfg.audio.output_proj_dims, cfg.text.hidden_size, cfg.audio.rms_norm_eps, dtype));
     }
 }
 
 Tensor Gemma4Model::forward(const infinilm::InfinilmModel::Input &input,
                             global_state::ForwardContext &forward_context) const {
-    return language_model_->forward(input, forward_context);
+    const bool has_images = input.pixel_values.has_value() && !input.pixel_values->empty();
+    const bool has_audios = input.audio_features.has_value() && !input.audio_features->empty();
+    if (!has_images && !has_audios) {
+        return language_model_->forward(input, forward_context);
+    }
+
+    auto &runtime = forward_context.require_runtime();
+    if (!input.input_ids.has_value()) {
+        throw std::invalid_argument("Gemma4Model: multimodal forward requires input_ids");
+    }
+    const auto &ids = input.input_ids.value();
+    const size_t bsz = ids->size(0);
+    const size_t seq_len = ids->size(1);
+    const size_t text_hidden = cfg_.text.hidden_size;
+
+    // 1. 控制面解析多模态占位符并将多模态位置临时替换为 pad_token_id=0（对齐 HF PLE 语义）
+    auto host_ids = read_int_tensor_host(runtime, ids);
+    std::vector<int64_t> llm_host_ids = host_ids;
+    for (auto &tok : llm_host_ids) {
+        if (tok == cfg_.image_token_id || tok == cfg_.audio_token_id || tok == cfg_.video_token_id) {
+            tok = 0; // pad_token_id
+        }
+    }
+    const Device cpu_dev(Device::Type::kCpu, 0);
+    auto llm_ids = Tensor::empty(runtime, ids->shape(), DataType::kInt64);
+    llm_ids->copy_from(runtime, Tensor::from_blob(llm_host_ids.data(), ids->shape(), DataType::kInt64, cpu_dev));
+    runtime.syncStream();
+
+    auto hidden = language_model_->embed_tokens_scaled(runtime, llm_ids);
+    auto per_layer_inputs = language_model_->compute_per_layer_inputs(runtime, llm_ids, hidden);
+
+    std::vector<std::pair<size_t, size_t>> vision_ranges;
+    const auto dev_type = runtime.device().type();
+
+    // 2. 视觉编码与软 Token 替换（设备侧 Copy，零 CPU fallback）
+    if (has_images) {
+        if (!vision_tower_ || !embed_vision_) {
+            throw std::runtime_error("Gemma4Model: pixel_values provided but vision_config is disabled");
+        }
+        const auto &pvs = input.pixel_values.value();
+        std::vector<size_t> per_req_img_idx(bsz, 0);
+
+        for (size_t i = 0; i < pvs.size(); ++i) {
+            const size_t req_id = (input.image_req_ids.has_value() && i < input.image_req_ids->size())
+                                    ? (*input.image_req_ids)[i]
+                                    : 0;
+            if (req_id >= bsz) {
+                throw std::out_of_range("Gemma4Model: image_req_id out of batch bounds");
+            }
+            std::optional<std::pair<size_t, size_t>> tgt_hw;
+            if (input.tgt_sizes.has_value() && i < input.tgt_sizes->size()) {
+                auto hw = read_int_tensor_host(runtime, (*input.tgt_sizes)[i]);
+                if (hw.size() >= 2 && hw[0] > 0 && hw[1] > 0) {
+                    tgt_hw = std::make_pair(static_cast<size_t>(hw[0]), static_cast<size_t>(hw[1]));
+                }
+            }
+
+            auto vis_hidden = vision_tower_->forward(runtime, pvs[i], tgt_hw);
+            auto img_embeds = embed_vision_->forward(runtime, vis_hidden); // [num_soft, text_hidden]
+            const size_t num_soft = img_embeds->size(0);
+
+            size_t st = 0;
+            size_t en = 0;
+            if (input.image_bound.has_value() && i < input.image_bound->size()) {
+                auto bnd = read_int_tensor_host(runtime, (*input.image_bound)[i]);
+                if (bnd.size() < 2) {
+                    throw std::invalid_argument("Gemma4Model: invalid image_bound tensor");
+                }
+                st = static_cast<size_t>(bnd[0]);
+                en = static_cast<size_t>(bnd[1]);
+            } else {
+                auto spans = find_contiguous_spans(host_ids, req_id * seq_len, seq_len, cfg_.image_token_id);
+                const size_t local_idx = per_req_img_idx[req_id]++;
+                if (local_idx >= spans.size()) {
+                    throw std::invalid_argument("Gemma4Model: more images than image_token_id spans in input_ids");
+                }
+                st = spans[local_idx].first;
+                en = spans[local_idx].second;
+            }
+            if (en <= st || en > seq_len || (en - st) != num_soft) {
+                throw std::invalid_argument(
+                    "Gemma4Model: image soft token count mismatch (span=" + std::to_string(en - st) + ", encoded=" + std::to_string(num_soft) + ")");
+            }
+
+            auto dst_slot = hidden->narrow({{0, req_id, 1}, {1, st, num_soft}})->view({num_soft, text_hidden});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, RecordingPolicy::DeviceOnly,
+                infini::ops::Copy::DefaultConfig(dev_type),
+                img_embeds, false, dst_slot);
+            if (req_id == 0) {
+                vision_ranges.emplace_back(st, en);
+            }
+        }
+    }
+
+    // 3. 音频编码与软 Token 替换（仅 E2B/E4B 启用，31B 严格隔离；设备侧 Copy，零 CPU fallback）
+    if (has_audios) {
+        if (!audio_tower_ || !embed_audio_) {
+            throw std::invalid_argument("Gemma4Model: audio_features provided for model without audio_config");
+        }
+        const auto &afs = input.audio_features.value();
+        std::vector<size_t> per_req_aud_idx(bsz, 0);
+
+        for (size_t i = 0; i < afs.size(); ++i) {
+            const size_t req_id = (input.audio_req_ids.has_value() && i < input.audio_req_ids->size())
+                                    ? (*input.audio_req_ids)[i]
+                                    : 0;
+            if (req_id >= bsz) {
+                throw std::out_of_range("Gemma4Model: audio_req_id out of batch bounds");
+            }
+            auto aud_hidden = audio_tower_->forward(runtime, afs[i]);
+            auto aud_embeds = embed_audio_->forward(runtime, aud_hidden); // [T_out, text_hidden]
+            const size_t num_soft = aud_embeds->size(0);
+
+            size_t st = 0;
+            size_t en = 0;
+            if (input.audio_bound.has_value() && i < input.audio_bound->size()) {
+                auto bnd = read_int_tensor_host(runtime, (*input.audio_bound)[i]);
+                if (bnd.size() < 2) {
+                    throw std::invalid_argument("Gemma4Model: invalid audio_bound tensor");
+                }
+                st = static_cast<size_t>(bnd[0]);
+                en = static_cast<size_t>(bnd[1]);
+            } else {
+                auto spans = find_contiguous_spans(host_ids, req_id * seq_len, seq_len, cfg_.audio_token_id);
+                const size_t local_idx = per_req_aud_idx[req_id]++;
+                if (local_idx >= spans.size()) {
+                    throw std::invalid_argument("Gemma4Model: more audios than audio_token_id spans in input_ids");
+                }
+                st = spans[local_idx].first;
+                en = spans[local_idx].second;
+            }
+            if (en <= st || en > seq_len || (en - st) != num_soft) {
+                throw std::invalid_argument(
+                    "Gemma4Model: audio soft token count mismatch (span=" + std::to_string(en - st) + ", encoded=" + std::to_string(num_soft) + ")");
+            }
+
+            auto dst_slot = hidden->narrow({{0, req_id, 1}, {1, st, num_soft}})->view({num_soft, text_hidden});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, RecordingPolicy::DeviceOnly,
+                infini::ops::Copy::DefaultConfig(dev_type),
+                aud_embeds, false, dst_slot);
+        }
+    }
+
+    return language_model_->forward_from_embeds(
+        runtime, std::move(hidden), per_layer_inputs, input, forward_context,
+        vision_ranges.empty() ? nullptr : &vision_ranges);
 }
 
 Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
@@ -49,9 +268,8 @@ Gemma4ForConditionalGeneration::Gemma4ForConditionalGeneration(
 
     if (cfg_.text.final_logit_softcapping > 0.0) {
         const double cap = cfg_.text.final_logit_softcapping;
-        softcap_inv_2_buf_ = detail::make_filled_tensor(runtime, {1}, dtype, 2.0 / cap);
-        softcap_2_buf_ = detail::make_filled_tensor(runtime, {1}, dtype, 2.0 * cap);
-        softcap_neg_buf_ = detail::make_filled_tensor(runtime, {1}, dtype, -cap);
+        softcap_inv_f32_buf_ = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, 1.0 / cap);
+        softcap_f32_buf_ = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, cap);
     }
 }
 
@@ -68,11 +286,14 @@ InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
     auto embed_w_t = model_->embed_tokens_weight()->permute({1, 0});
     auto logits = detail::run_gemm(runtime, hidden, embed_w_t, 1.0f);
 
-    // 说明：cap * tanh(x / cap) 在 BF16 下若用 2*cap*sigmoid(2x/cap)-cap 会引入 60*2^-8 ≈ 0.23 的灾难性抵消误差；
-    // 对于贪心解码，tanh 单调递增不改变 argmax；待 MetaX 补齐 FP32 Tanh 算子后直接走原生 FP32 softcapping。
-    (void)softcap_inv_2_buf_;
-    (void)softcap_2_buf_;
-    (void)softcap_neg_buf_;
+    // 原生 FP32 final_logit_softcapping：cap * tanh(logits_f32 / cap)（使用 MetaX slot 0 Cast + Tanh）
+    if (cfg_.text.final_logit_softcapping > 0.0) {
+        auto logits_f32 = detail::run_cast(runtime, logits, DataType::kFloat32);
+        logits_f32 = detail::run_mul_scalar_buf(runtime, logits_f32, softcap_inv_f32_buf_);
+        logits_f32 = detail::run_tanh(runtime, logits_f32);
+        logits_f32 = detail::run_mul_scalar_buf(runtime, logits_f32, softcap_f32_buf_);
+        logits = detail::run_cast(runtime, logits_f32, logits->dtype());
+    }
     return {logits};
 }
 

@@ -1,14 +1,27 @@
 #include "gemma4_attention.hpp"
 #include "../../execution/submit.hpp"
+#include <algorithm>
 #include <base/add.h>
+#include <base/cast.h>
+#include <base/cat.h>
+#include <base/clamp.h>
+#include <base/conv1d.h>
+#include <base/conv2d.h>
 #include <base/copy.h>
 #include <base/fill.h>
 #include <base/gelu.h>
 #include <base/gemm.h>
+#include <base/layer_norm.h>
 #include <base/mul.h>
+#include <base/pad.h>
+#include <base/relu.h>
 #include <base/rms_norm.h>
 #include <base/rotary_embedding.h>
+#include <base/sigmoid.h>
+#include <base/silu.h>
 #include <base/softmax.h>
+#include <base/softplus.h>
+#include <base/tanh.h>
 #include <base/tril.h>
 #include <base/triu.h>
 #include <cmath>
@@ -25,17 +38,32 @@ using infinilm::layers::linear::ReplicatedLinear;
 using infinilm::runtime::DataType;
 using infinilm::runtime::Device;
 using infinilm::runtime::Runtime;
+using infinilm::runtime::Shape;
 using infinilm::runtime::Tensor;
+using infinilm::weights::Weight;
 
 namespace detail {
 
-Tensor make_filled_tensor(Runtime &runtime, const infinilm::runtime::Shape &shape, DataType dtype, double value) {
+Tensor make_filled_tensor(Runtime &runtime, const Shape &shape, DataType dtype, double value) {
     auto t = Tensor::empty(runtime, shape, dtype);
     infinilm::execution::submit<infini::ops::Fill>(
         runtime, RecordingPolicy::DeviceOnly,
         infini::ops::Fill::DefaultConfig(runtime.device().type()),
         t, value, t);
     return t;
+}
+
+Tensor copy_f32_to_device(Runtime &runtime, const std::vector<float> &data,
+                          const Shape &shape, DataType target_dtype) {
+    auto dev_f32 = Tensor::empty(runtime, shape, DataType::kFloat32);
+    const Device cpu_dev(Device::Type::kCpu, 0);
+    auto host = Tensor::from_blob(const_cast<float *>(data.data()), shape, DataType::kFloat32, cpu_dev);
+    dev_f32->copy_from(runtime, host);
+    runtime.syncStream();
+    if (target_dtype == DataType::kFloat32) {
+        return dev_f32;
+    }
+    return run_cast(runtime, dev_f32, target_dtype);
 }
 
 Tensor build_cos_sin_cache(Runtime &runtime, size_t max_pos, size_t head_dim,
@@ -60,57 +88,19 @@ Tensor build_cos_sin_cache(Runtime &runtime, size_t max_pos, size_t head_dim,
             combined_f32[pos * head_dim + half + d] = std::sin(angle);
         }
     }
-
-    auto dev = Tensor::empty(runtime, {max_pos, head_dim}, dtype);
-    const Device cpu_dev(Device::Type::kCpu, 0);
-    if (dtype == DataType::kFloat32) {
-        auto host = Tensor::from_blob(combined_f32.data(), {max_pos, head_dim}, dtype, cpu_dev);
-        dev->copy_from(runtime, host);
-    } else if (dtype == DataType::kBFloat16) {
-        std::vector<uint16_t> buf(combined_f32.size());
-        for (size_t i = 0; i < combined_f32.size(); ++i) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, &combined_f32[i], sizeof(bits));
-            bits += 0x7FFFu + ((bits >> 16) & 1u);
-            buf[i] = static_cast<uint16_t>(bits >> 16);
-        }
-        auto host = Tensor::from_blob(buf.data(), {max_pos, head_dim}, dtype, cpu_dev);
-        dev->copy_from(runtime, host);
-    } else if (dtype == DataType::kFloat16) {
-        std::vector<uint16_t> buf(combined_f32.size());
-        for (size_t i = 0; i < combined_f32.size(); ++i) {
-            uint32_t x = 0;
-            std::memcpy(&x, &combined_f32[i], sizeof(x));
-            uint32_t sign = (x >> 16) & 0x8000u;
-            int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
-            uint32_t mant = (x >> 13) & 0x03FFu;
-            if (exp <= 0) {
-                buf[i] = static_cast<uint16_t>(sign);
-            } else if (exp >= 31) {
-                buf[i] = static_cast<uint16_t>(sign | 0x7C00u);
-            } else {
-                buf[i] = static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
-            }
-        }
-        auto host = Tensor::from_blob(buf.data(), {max_pos, head_dim}, dtype, cpu_dev);
-        dev->copy_from(runtime, host);
-    } else {
-        throw std::invalid_argument("Gemma4 build_cos_sin_cache: unsupported dtype");
-    }
-    runtime.syncStream();
-    return dev;
+    return copy_f32_to_device(runtime, combined_f32, {max_pos, head_dim}, dtype);
 }
 
 Tensor run_gemm(Runtime &runtime, const Tensor &a, const Tensor &b, float alpha) {
-    auto out_shape = a->shape();
-    out_shape.back() = b->size(b->ndim() - 1);
-    auto out = Tensor::empty(runtime, out_shape, a->dtype());
     const auto dev_type = runtime.device().type();
+    auto out_shape = a->shape();
+    out_shape.back() = b->shape().back();
+    auto out = Tensor::empty(runtime, out_shape, a->dtype());
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, RecordingPolicy::DeviceOnly,
         infini::ops::Gemm::DefaultConfig(dev_type),
         a, b, std::optional<Tensor>{}, std::optional<float>{alpha},
-        std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, out);
+        std::optional<float>{0.0f}, std::optional<int>{0}, std::optional<int>{0}, out);
     return out;
 }
 
@@ -118,7 +108,121 @@ Tensor run_gelu_tanh(Runtime &runtime, const Tensor &x) {
     auto out = Tensor::empty(runtime, x->shape(), x->dtype());
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
-        x, std::string{"tanh"}, out);
+        x, std::string("tanh"), out);
+    return out;
+}
+
+Tensor run_silu(Runtime &runtime, const Tensor &x) {
+    auto out = Tensor::empty(runtime, x->shape(), x->dtype());
+    infinilm::execution::submit<infini::ops::Silu>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Silu::DefaultConfig(runtime.device().type()),
+        x, out);
+    return out;
+}
+
+Tensor run_sigmoid(Runtime &runtime, const Tensor &x) {
+    auto out = Tensor::empty(runtime, x->shape(), x->dtype());
+    infinilm::execution::submit<infini::ops::Sigmoid>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Sigmoid::DefaultConfig(runtime.device().type()),
+        x, out);
+    return out;
+}
+
+Tensor run_relu(Runtime &runtime, const Tensor &x) {
+    auto out = Tensor::empty(runtime, x->shape(), x->dtype());
+    infinilm::execution::submit<infini::ops::Relu>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Relu::DefaultConfig(runtime.device().type()),
+        x, out);
+    return out;
+}
+
+Tensor run_softplus(Runtime &runtime, const Tensor &x, double beta, double threshold) {
+    auto out = Tensor::empty(runtime, x->shape(), x->dtype());
+    infinilm::execution::submit<infini::ops::Softplus>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Softplus::DefaultConfig(runtime.device().type()),
+        x, beta, threshold, out);
+    return out;
+}
+
+Tensor run_tanh(Runtime &runtime, const Tensor &x) {
+    auto out = Tensor::empty(runtime, x->shape(), x->dtype());
+    infinilm::execution::submit<infini::ops::Tanh>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Tanh::DefaultConfig(runtime.device().type()),
+        x, out);
+    return out;
+}
+
+Tensor run_cast(Runtime &runtime, const Tensor &x, DataType target_dtype) {
+    if (x->dtype() == target_dtype) {
+        return x;
+    }
+    auto out = Tensor::empty(runtime, x->shape(), target_dtype);
+    infinilm::execution::submit<infini::ops::Cast>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Cast::DefaultConfig(runtime.device().type()),
+        x, out);
+    return out;
+}
+
+Tensor run_clamp_scalar(Runtime &runtime, const Tensor &x,
+                        std::optional<double> min_val, std::optional<double> max_val) {
+    auto out = Tensor::empty(runtime, x->shape(), x->dtype());
+    infinilm::execution::submit<infini::ops::Clamp>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Clamp::DefaultConfig(runtime.device().type()),
+        x, min_val, max_val, out);
+    return out;
+}
+
+Tensor run_clamp_tensor(Runtime &runtime, const Tensor &x,
+                        const std::optional<Tensor> &min_val,
+                        const std::optional<Tensor> &max_val) {
+    auto out = Tensor::empty(runtime, x->shape(), x->dtype());
+    infinilm::execution::submit<infini::ops::Clamp>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Clamp::DefaultConfig(runtime.device().type()),
+        x, min_val, max_val, out);
+    return out;
+}
+
+Tensor run_pad(Runtime &runtime, const Tensor &x, const std::vector<int64_t> &pad, double value) {
+    auto out_shape = x->shape();
+    const size_t ndim = out_shape.size();
+    const size_t num_pairs = pad.size() / 2;
+    for (size_t i = 0; i < num_pairs; ++i) {
+        out_shape[ndim - 1 - i] = static_cast<size_t>(
+            static_cast<int64_t>(out_shape[ndim - 1 - i]) + pad[2 * i] + pad[2 * i + 1]);
+    }
+    auto out = Tensor::empty(runtime, out_shape, x->dtype());
+    infinilm::execution::submit<infini::ops::Pad>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Pad::DefaultConfig(runtime.device().type()),
+        x, pad, std::string("constant"), std::optional<double>(value), out);
+    return out;
+}
+
+Tensor run_cat(Runtime &runtime, const std::vector<Tensor> &tensors, int64_t dim) {
+    if (tensors.empty()) {
+        throw std::invalid_argument("run_cat requires non-empty tensor list");
+    }
+    const auto ndim = static_cast<int64_t>(tensors[0]->ndim());
+    int64_t norm_dim = dim < 0 ? dim + ndim : dim;
+    auto out_shape = tensors[0]->shape();
+    size_t cat_len = 0;
+    for (const auto &t : tensors) {
+        cat_len += t->size(static_cast<size_t>(norm_dim));
+    }
+    out_shape[static_cast<size_t>(norm_dim)] = cat_len;
+    auto out = Tensor::empty(runtime, out_shape, tensors[0]->dtype());
+    infinilm::execution::submit<infini::ops::Cat>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Cat::DefaultConfig(runtime.device().type()),
+        tensors, norm_dim, out);
     return out;
 }
 
@@ -139,26 +243,120 @@ Tensor run_add(Runtime &runtime, const Tensor &a, const Tensor &b) {
 }
 
 Tensor run_mul_scalar_buf(Runtime &runtime, const Tensor &x, const Tensor &scalar_1) {
-    std::vector<size_t> bshape(x->ndim(), 1);
-    auto s_view = scalar_1->view(bshape);
-    return run_mul(runtime, x, s_view);
+    auto bcast = scalar_1->as_strided(x->shape(), std::vector<ptrdiff_t>(x->ndim(), 0));
+    return run_mul(runtime, x, bcast);
 }
 
 Tensor run_add_scalar_buf(Runtime &runtime, const Tensor &x, const Tensor &scalar_1) {
-    std::vector<size_t> bshape(x->ndim(), 1);
-    auto s_view = scalar_1->view(bshape);
-    return run_add(runtime, x, s_view);
+    auto bcast = scalar_1->as_strided(x->shape(), std::vector<ptrdiff_t>(x->ndim(), 0));
+    return run_add(runtime, x, bcast);
 }
 
 Tensor run_rmsnorm_with_weight(Runtime &runtime, const Tensor &x, const Tensor &weight, double eps) {
-    auto y = Tensor::empty(runtime, x->shape(), x->dtype());
+    const auto shape = x->shape();
+    const size_t last = shape.back();
+    const size_t rows = x->numel() / last;
+    auto x_2d = x->contiguous(runtime)->view({rows, last});
+    auto out_2d = Tensor::empty(runtime, {rows, last}, x->dtype());
     infinilm::execution::submit<infini::ops::RmsNorm>(
         runtime, infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
-        x, weight, static_cast<float>(eps), y);
-    return y;
+        x_2d, weight, static_cast<float>(eps), out_2d);
+    return out_2d->view(shape);
+}
+
+Tensor run_layer_norm(Runtime &runtime, const Tensor &x, const Tensor &weight, double eps) {
+    const auto shape = x->shape();
+    const size_t last = shape.back();
+    const size_t rows = x->numel() / last;
+    auto x_2d = x->contiguous(runtime)->view({rows, last});
+    auto out_2d = Tensor::empty(runtime, {rows, last}, x->dtype());
+    infinilm::execution::submit<infini::ops::LayerNorm>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::LayerNorm::DefaultConfig(runtime.device().type()),
+        x_2d, weight, std::optional<infini::ops::Tensor>{}, static_cast<float>(eps), out_2d);
+    return out_2d->view(shape);
+}
+
+Tensor run_conv2d(Runtime &runtime, const Tensor &input, const Tensor &weight,
+                  const std::vector<int64_t> &stride, const std::vector<int64_t> &padding,
+                  const std::vector<int64_t> &dilation, int64_t groups) {
+    const size_t n = input->size(0);
+    const size_t c_out = weight->size(0);
+    const int64_t h_in = static_cast<int64_t>(input->size(2));
+    const int64_t w_in = static_cast<int64_t>(input->size(3));
+    const int64_t kh = static_cast<int64_t>(weight->size(2));
+    const int64_t kw = static_cast<int64_t>(weight->size(3));
+    const size_t h_out = static_cast<size_t>((h_in + 2 * padding[0] - dilation[0] * (kh - 1) - 1) / stride[0] + 1);
+    const size_t w_out = static_cast<size_t>((w_in + 2 * padding[1] - dilation[1] * (kw - 1) - 1) / stride[1] + 1);
+    auto out = Tensor::empty(runtime, {n, c_out, h_out, w_out}, input->dtype());
+    infinilm::execution::submit<infini::ops::Conv2d>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Conv2d::DefaultConfig(runtime.device().type()),
+        input, weight, std::optional<infini::ops::Tensor>{}, stride, padding, dilation, groups, out);
+    return out;
+}
+
+Tensor run_conv1d(Runtime &runtime, const Tensor &input, const Tensor &weight,
+                  const std::vector<int64_t> &stride, const std::vector<int64_t> &padding,
+                  const std::vector<int64_t> &dilation, int64_t groups) {
+    const size_t n = input->size(0);
+    const size_t c_out = weight->size(0);
+    const int64_t l_in = static_cast<int64_t>(input->size(2));
+    const int64_t kl = static_cast<int64_t>(weight->size(2));
+    const size_t l_out = static_cast<size_t>((l_in + 2 * padding[0] - dilation[0] * (kl - 1) - 1) / stride[0] + 1);
+    auto out = Tensor::empty(runtime, {n, c_out, l_out}, input->dtype());
+    infinilm::execution::submit<infini::ops::Conv1d>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::Conv1d::DefaultConfig(runtime.device().type()),
+        input, weight, std::optional<infini::ops::Tensor>{}, stride, padding, dilation, groups, out);
+    return out;
 }
 
 } // namespace detail
+
+Gemma4ClippableLinear::Gemma4ClippableLinear(Runtime &runtime,
+                                             size_t in_features,
+                                             size_t out_features,
+                                             bool use_clipped_linears,
+                                             DataType dtype)
+    : use_clipped_(use_clipped_linears) {
+    linear_ = bind_child("linear", std::make_shared<ReplicatedLinear>(runtime, in_features, out_features, false, dtype));
+    if (use_clipped_) {
+        input_min_ = bind_weight("input_min", Weight(runtime, {}, dtype));
+        input_max_ = bind_weight("input_max", Weight(runtime, {}, dtype));
+        output_min_ = bind_weight("output_min", Weight(runtime, {}, dtype));
+        output_max_ = bind_weight("output_max", Weight(runtime, {}, dtype));
+    }
+}
+
+Tensor Gemma4ClippableLinear::forward(Runtime &runtime, const Tensor &x) const {
+    Tensor cur = x;
+    if (use_clipped_) {
+        cur = detail::run_clamp_tensor(runtime, cur, input_min_.tensor(), input_max_.tensor());
+    }
+    cur = linear_->forward(runtime, cur);
+    if (use_clipped_) {
+        cur = detail::run_clamp_tensor(runtime, cur, output_min_.tensor(), output_max_.tensor());
+    }
+    return cur;
+}
+
+Gemma4MultimodalEmbedder::Gemma4MultimodalEmbedder(Runtime &runtime,
+                                                   size_t multimodal_hidden_size,
+                                                   size_t text_hidden_size,
+                                                   double rms_norm_eps,
+                                                   DataType dtype)
+    : eps_(rms_norm_eps) {
+    norm_ones_ = detail::make_filled_tensor(runtime, {multimodal_hidden_size}, dtype, 1.0);
+    embedding_projection_ = bind_child(
+        "embedding_projection",
+        std::make_shared<ReplicatedLinear>(runtime, multimodal_hidden_size, text_hidden_size, false, dtype));
+}
+
+Tensor Gemma4MultimodalEmbedder::forward(Runtime &runtime, const Tensor &inputs_embeds) const {
+    auto normed = detail::run_rmsnorm_with_weight(runtime, inputs_embeds, norm_ones_, eps_);
+    return embedding_projection_->forward(runtime, normed);
+}
 
 Gemma4Attention::Gemma4Attention(Runtime &runtime,
                                  const Gemma4TextConfig &cfg,
@@ -166,28 +364,28 @@ Gemma4Attention::Gemma4Attention(Runtime &runtime,
                                  DataType dtype,
                                  const engine::distributed::RankInfo &)
     : layer_idx_(layer_idx),
-      layer_type_(cfg.layer_types.at(layer_idx)),
+      layer_type_(cfg.layer_types[layer_idx]),
       is_sliding_(cfg.is_sliding(layer_idx)),
       is_kv_shared_(cfg.is_kv_shared(layer_idx)),
       k_eq_v_(cfg.layer_k_eq_v(layer_idx)),
+      use_bidir_vision_(cfg.use_bidirectional_attention == "vision"),
       head_dim_(cfg.layer_head_dim(layer_idx)),
       kv_heads_(cfg.layer_kv_heads(layer_idx)),
       num_heads_(cfg.num_attention_heads),
       sliding_window_(cfg.sliding_window),
       rms_norm_eps_(cfg.rms_norm_eps) {
     const size_t h = cfg.hidden_size;
-
     v_norm_ones_ = detail::make_filled_tensor(runtime, {head_dim_}, dtype, 1.0);
-    q_proj_ = bind_child("q_proj", std::make_shared<ReplicatedLinear>(runtime, h, num_heads_ * head_dim_, cfg.attention_bias, dtype));
+    q_proj_ = bind_child("q_proj", std::make_shared<ReplicatedLinear>(runtime, h, num_heads_ * head_dim_, false, dtype));
     q_norm_ = bind_child("q_norm", std::make_shared<RMSNorm>(runtime, head_dim_, rms_norm_eps_, dtype));
-    o_proj_ = bind_child("o_proj", std::make_shared<ReplicatedLinear>(runtime, num_heads_ * head_dim_, h, cfg.attention_bias, dtype));
     if (!is_kv_shared_) {
-        k_proj_ = bind_child("k_proj", std::make_shared<ReplicatedLinear>(runtime, h, kv_heads_ * head_dim_, cfg.attention_bias, dtype));
+        k_proj_ = bind_child("k_proj", std::make_shared<ReplicatedLinear>(runtime, h, kv_heads_ * head_dim_, false, dtype));
         k_norm_ = bind_child("k_norm", std::make_shared<RMSNorm>(runtime, head_dim_, rms_norm_eps_, dtype));
         if (!k_eq_v_) {
-            v_proj_ = bind_child("v_proj", std::make_shared<ReplicatedLinear>(runtime, h, kv_heads_ * head_dim_, cfg.attention_bias, dtype));
+            v_proj_ = bind_child("v_proj", std::make_shared<ReplicatedLinear>(runtime, h, kv_heads_ * head_dim_, false, dtype));
         }
     }
+    o_proj_ = bind_child("o_proj", std::make_shared<ReplicatedLinear>(runtime, num_heads_ * head_dim_, h, false, dtype));
 }
 
 Tensor Gemma4Attention::forward(
@@ -197,51 +395,55 @@ Tensor Gemma4Attention::forward(
     const Tensor &cos_sin_cache,
     std::unordered_map<std::string, std::pair<Tensor, Tensor>> &shared_kv_states,
     size_t past_len,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    const std::vector<std::pair<size_t, size_t>> *vision_ranges) const {
     const size_t bsz = hidden_states->size(0);
     const size_t seq_len = hidden_states->size(1);
     const size_t ng = num_heads_ / kv_heads_;
     const auto dev_type = runtime.device().type();
 
-    auto x = hidden_states;
-    auto q = q_proj_->forward(runtime, x)->view({bsz * seq_len * num_heads_, head_dim_});
-    q = q_norm_->forward(runtime, q);
-    auto q_flat = q->view({bsz * seq_len, num_heads_, head_dim_});
+    // 1. Q 投影、RMSNorm 与位置旋转（滑动层常规 RoPE / 全局层 p-RoPE）
+    Tensor x_mut = hidden_states;
+    auto q = q_proj_->forward(runtime, x_mut)->view({bsz * seq_len, num_heads_, head_dim_});
+    q = detail::run_rmsnorm_with_weight(runtime, q, q_norm_->weight(), rms_norm_eps_);
     infinilm::execution::submit<infini::ops::RotaryEmbedding>(
         runtime, RecordingPolicy::AllowHostReplay,
         infini::ops::RotaryEmbedding::DefaultConfig(dev_type),
-        pos_ids, q_flat, std::optional<Tensor>{}, cos_sin_cache,
+        pos_ids, q, std::optional<Tensor>{}, cos_sin_cache,
         static_cast<int64_t>(head_dim_), true, int64_t{0}, false);
-    auto q_bhsd = q_flat->view({bsz, seq_len, num_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
+    auto q_bhsd = q->view({bsz, seq_len, num_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
 
-    Tensor k_bhsd;
-    Tensor v_bhsd;
+    // 2. K / V 计算、KV 跨层共享与 Static KV Cache 读写
+    Tensor k_bhsd, v_bhsd;
     if (is_kv_shared_) {
         auto it = shared_kv_states.find(layer_type_);
         if (it == shared_kv_states.end()) {
-            throw std::runtime_error("Gemma4Attention: missing shared KV state for " + layer_type_);
+            throw std::runtime_error("Gemma4Attention: KV shared layer missing source state for " + layer_type_);
         }
         k_bhsd = it->second.first;
         v_bhsd = it->second.second;
     } else {
-        auto k_raw = k_proj_->forward(runtime, x)->view({bsz * seq_len * kv_heads_, head_dim_});
-        auto v_raw = k_eq_v_ ? k_raw : v_proj_->forward(runtime, x)->view({bsz * seq_len * kv_heads_, head_dim_});
+        auto k_raw = k_proj_->forward(runtime, x_mut);
+        auto v_raw = k_eq_v_ ? k_raw : v_proj_->forward(runtime, x_mut);
 
-        auto k_normed = k_norm_->forward(runtime, k_raw)->view({bsz * seq_len, kv_heads_, head_dim_});
+        auto k = k_raw->view({bsz * seq_len, kv_heads_, head_dim_});
+        k = detail::run_rmsnorm_with_weight(runtime, k, k_norm_->weight(), rms_norm_eps_);
         infinilm::execution::submit<infini::ops::RotaryEmbedding>(
             runtime, RecordingPolicy::AllowHostReplay,
             infini::ops::RotaryEmbedding::DefaultConfig(dev_type),
-            pos_ids, k_normed, std::optional<Tensor>{}, cos_sin_cache,
+            pos_ids, k, std::optional<Tensor>{}, cos_sin_cache,
             static_cast<int64_t>(head_dim_), true, int64_t{0}, false);
-        k_bhsd = k_normed->view({bsz, seq_len, kv_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
 
-        auto v_normed = detail::run_rmsnorm_with_weight(runtime, v_raw, v_norm_ones_, rms_norm_eps_);
-        v_bhsd = v_normed->view({bsz, seq_len, kv_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
+        auto v = v_raw->view({bsz * seq_len, kv_heads_, head_dim_});
+        v = detail::run_rmsnorm_with_weight(runtime, v, v_norm_ones_, rms_norm_eps_);
 
-        // 若已通过 reset_cache 分配异构 KV Cache，则执行设备侧写入并按需切片历史上下文（0 CPU fallback）
-        if (2 * layer_idx_ + 1 < forward_context.kv_cache_vec.size()) {
-            auto &k_cache = forward_context.kv_cache_vec[2 * layer_idx_];
-            auto &v_cache = forward_context.kv_cache_vec[2 * layer_idx_ + 1];
+        k_bhsd = k->view({bsz, seq_len, kv_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
+        v_bhsd = v->view({bsz, seq_len, kv_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
+
+        const size_t cache_idx = layer_idx_ * 2;
+        if (cache_idx + 1 < forward_context.kv_cache_vec.size()) {
+            auto &k_cache = forward_context.kv_cache_vec[cache_idx];
+            auto &v_cache = forward_context.kv_cache_vec[cache_idx + 1];
             const size_t full_len = past_len + seq_len;
             if (bsz > k_cache->size(0) || full_len > k_cache->size(2)) {
                 throw std::out_of_range("Gemma4Attention: sequence length or batch exceeds static KV cache capacity");
@@ -254,7 +456,6 @@ Tensor Gemma4Attention::forward(
             infinilm::execution::submit<infini::ops::Copy>(
                 runtime, infini::ops::Copy::DefaultConfig(dev_type), v_bhsd, false, v_slot);
 
-            // Decode(seq_len==1) 且 Sliding 层超出窗口时直接切片最近 sliding_window_ 个 token，省去无效计算
             size_t start_pos = 0;
             size_t win_len = full_len;
             if (seq_len == 1 && is_sliding_ && full_len > sliding_window_) {
@@ -268,26 +469,42 @@ Tensor Gemma4Attention::forward(
     }
 
     const size_t total_len = k_bhsd->size(2);
-    // GQA 布局重组：[bsz * kv_heads, ng * seq_len, head_dim] x [bsz * kv_heads, head_dim, total_len]
     auto Q = q_bhsd->view({bsz * kv_heads_, ng * seq_len, head_dim_});
     auto K_t = k_bhsd->view({bsz * kv_heads_, total_len, head_dim_})->permute({0, 2, 1});
     auto V = v_bhsd->view({bsz * kv_heads_, total_len, head_dim_});
 
-    auto scores = detail::run_gemm(runtime, Q, K_t, 1.0f); // Gemma 4 scaling = 1.0
+    auto scores = detail::run_gemm(runtime, Q, K_t, 1.0f);
     auto scores_3d = scores->view({bsz * num_heads_, seq_len, total_len});
 
-    // 因果掩码 + 滑动窗口掩码（Prefill / Chunked Prefill 生效；Decode 阶段已按窗口切片无需掩码）
+    // 3. 掩码：Full 层纯因果；Sliding 层按 use_bidirectional_attention="vision" 叠加图块双向掩码与滑动窗口掩码
     if (seq_len > 1) {
         const auto rows = static_cast<int64_t>(seq_len);
         const auto cols = static_cast<int64_t>(total_len);
+        const bool apply_bidir = is_sliding_ && use_bidir_vision_ && vision_ranges != nullptr && !vision_ranges->empty();
+
         auto mask = detail::make_filled_tensor(runtime, {seq_len, total_len}, scores_3d->dtype(),
                                                -std::numeric_limits<double>::infinity());
         infinilm::execution::submit<infini::ops::Triu>(
             runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
             mask, cols - rows + 1, mask);
-        infinilm::execution::submit<infini::ops::Tril>(
-            runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
-            scores_3d, cols - rows, scores_3d);
+
+        if (apply_bidir) {
+            // 对齐 HF create_masks_for_vision_model: OR(causal, blockwise) 仅作用于 sliding_attention 层
+            for (const auto &rng : *vision_ranges) {
+                const size_t st = rng.first;
+                const size_t en = std::min(rng.second, seq_len);
+                if (en > st && past_len + en <= total_len) {
+                    auto blk = mask->narrow({{0, st, en - st}, {1, past_len + st, en - st}});
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, RecordingPolicy::DeviceOnly, infini::ops::Fill::DefaultConfig(dev_type),
+                        blk, 0.0, blk);
+                }
+            }
+        } else {
+            infinilm::execution::submit<infini::ops::Tril>(
+                runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
+                scores_3d, cols - rows, scores_3d);
+        }
         infinilm::execution::submit<infini::ops::Add>(
             runtime, RecordingPolicy::DeviceOnly, infini::ops::Add::DefaultConfig(dev_type),
             scores_3d, mask, scores_3d);
@@ -299,9 +516,11 @@ Tensor Gemma4Attention::forward(
             infinilm::execution::submit<infini::ops::Tril>(
                 runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
                 sw_mask, sw_diag, sw_mask);
-            infinilm::execution::submit<infini::ops::Triu>(
-                runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
-                scores_3d, sw_diag + 1, scores_3d);
+            if (!apply_bidir) {
+                infinilm::execution::submit<infini::ops::Triu>(
+                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
+                    scores_3d, sw_diag + 1, scores_3d);
+            }
             infinilm::execution::submit<infini::ops::Add>(
                 runtime, RecordingPolicy::DeviceOnly, infini::ops::Add::DefaultConfig(dev_type),
                 scores_3d, sw_mask, scores_3d);

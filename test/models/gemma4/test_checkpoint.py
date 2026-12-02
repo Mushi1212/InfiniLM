@@ -115,6 +115,33 @@ class TestGemma4Checkpoint(unittest.TestCase):
                 if "audio_config" not in cfg:
                     self.assertFalse([k for k in actual_keys if "audio" in k])
 
+    def test_remap_gemma4_drops_unused_kv_shared_keys(self) -> None:
+        from infinilm.modeling_utils import _remap_gemma4
+
+        cfg_e2b = {
+            "model_type": "gemma4",
+            "text_config": {"num_hidden_layers": 35, "num_kv_shared_layers": 20},
+        }
+        sd = {
+            "model.language_model.layers.14.self_attn.k_proj.weight": 1,
+            "model.language_model.layers.15.self_attn.k_proj.weight": 2,
+            "model.language_model.layers.15.self_attn.k_norm.weight": 3,
+            "model.language_model.layers.15.self_attn.v_proj.weight": 4,
+            "model.language_model.layers.15.self_attn.q_proj.weight": 5,
+        }
+        out = _remap_gemma4(sd, cfg_e2b)
+        self.assertIn("model.language_model.layers.14.self_attn.k_proj.weight", out)
+        self.assertIn("model.language_model.layers.15.self_attn.q_proj.weight", out)
+        self.assertNotIn("model.language_model.layers.15.self_attn.k_proj.weight", out)
+        self.assertNotIn("model.language_model.layers.15.self_attn.k_norm.weight", out)
+        self.assertNotIn("model.language_model.layers.15.self_attn.v_proj.weight", out)
+
+        cfg_31b = {
+            "model_type": "gemma4",
+            "text_config": {"num_hidden_layers": 60, "num_kv_shared_layers": 0},
+        }
+        self.assertEqual(set(_remap_gemma4(sd, cfg_31b).keys()), set(sd.keys()))
+
 
 if __name__ == "__main__":
     unittest.main()

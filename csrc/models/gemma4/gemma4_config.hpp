@@ -115,6 +115,8 @@ struct Gemma4AudioConfig {
     double attention_logit_cap{50.0};
     double residual_weight{0.5};
     double rms_norm_eps{1e-6};
+    double gradient_clipping{10000000000.0};
+    double attention_invalid_logits_value{-1000000000.0};
     bool use_clipped_linears{true};
 };
 

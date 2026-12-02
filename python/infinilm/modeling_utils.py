@@ -329,6 +329,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
                 _remap_kimi_k3,
+                _remap_gemma4,
             )
             or (
                 remapper is _remap_baichuan
@@ -1328,6 +1329,25 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
+def _remap_gemma4(state_dict, config=None):
+    """过滤 Gemma 4 KV 共享层未使用的 k_proj / k_norm / v_proj 冗余权重（对齐 C++ 绑定集合，实现零多余 key）。"""
+    if not isinstance(config, dict):
+        return state_dict
+    tc = config.get("text_config") or {}
+    num_layers = int(tc.get("num_hidden_layers", 0) or 0)
+    num_kv_shared = int(tc.get("num_kv_shared_layers", 0) or 0)
+    if num_kv_shared <= 0 or num_layers <= num_kv_shared:
+        return state_dict
+    first_shared = num_layers - num_kv_shared
+    drop_set = set()
+    for i in range(first_shared, num_layers):
+        prefix = f"model.language_model.layers.{i}.self_attn."
+        drop_set.add(prefix + "k_proj.weight")
+        drop_set.add(prefix + "k_norm.weight")
+        drop_set.add(prefix + "v_proj.weight")
+    return {k: v for k, v in state_dict.items() if k not in drop_set}
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1339,4 +1359,5 @@ _WEIGHT_REMAPPER = {
     "qwen3_5_moe": _remap_qwen3_5_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "gemma4": _remap_gemma4,
 }

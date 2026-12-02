@@ -10,6 +10,7 @@
 #include "gemma4_config.hpp"
 #include "gemma4_moe.hpp"
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -34,7 +35,8 @@ public:
         const infinilm::runtime::Tensor *per_layer_input,
         std::unordered_map<std::string, std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>> &shared_kv_states,
         size_t past_len,
-        global_state::ForwardContext &forward_context) const;
+        global_state::ForwardContext &forward_context,
+        const std::vector<std::pair<size_t, size_t>> *vision_ranges = nullptr) const;
 
 private:
     bool enable_ple_{false};
@@ -71,6 +73,23 @@ public:
                     const Gemma4TextConfig &cfg,
                     infinilm::runtime::DataType dtype,
                     const engine::distributed::RankInfo &rank);
+
+    infinilm::runtime::Tensor embed_tokens_scaled(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &ids) const;
+
+    std::optional<infinilm::runtime::Tensor> compute_per_layer_inputs(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &ids,
+        const infinilm::runtime::Tensor &scaled_embeds) const;
+
+    infinilm::runtime::Tensor forward_from_embeds(
+        infinilm::runtime::Runtime &runtime,
+        infinilm::runtime::Tensor hidden,
+        const std::optional<infinilm::runtime::Tensor> &per_layer_inputs,
+        const infinilm::InfinilmModel::Input &input,
+        global_state::ForwardContext &forward_context,
+        const std::vector<std::pair<size_t, size_t>> *vision_ranges = nullptr) const;
 
     infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
                                       global_state::ForwardContext &forward_context) const;

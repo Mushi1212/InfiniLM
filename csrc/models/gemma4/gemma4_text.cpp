@@ -104,11 +104,13 @@ Tensor Gemma4TextDecoderLayer::forward(
     const Tensor *per_layer_input,
     std::unordered_map<std::string, std::pair<Tensor, Tensor>> &shared_kv_states,
     size_t past_len,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    const std::vector<std::pair<size_t, size_t>> *vision_ranges) const {
     // 1. 自注意力块
     auto residual = hidden_states;
     auto x = input_layernorm_->forward(runtime, hidden_states);
-    auto attn_out = self_attn_->forward(runtime, x, pos_ids, cos_sin_cache, shared_kv_states, past_len, forward_context);
+    auto attn_out = self_attn_->forward(
+        runtime, x, pos_ids, cos_sin_cache, shared_kv_states, past_len, forward_context, vision_ranges);
     attn_out = post_attention_layernorm_->forward(runtime, attn_out);
     auto h = detail::run_add(runtime, residual, attn_out);
 
@@ -172,33 +174,40 @@ Gemma4TextModel::Gemma4TextModel(Runtime &runtime,
     }
 }
 
-Tensor Gemma4TextModel::forward(const infinilm::InfinilmModel::Input &input,
-                                global_state::ForwardContext &forward_context) const {
-    auto &runtime = forward_context.require_runtime();
-    if (!input.input_ids.has_value()) {
-        throw std::invalid_argument("Gemma4TextModel requires input_ids");
+Tensor Gemma4TextModel::embed_tokens_scaled(Runtime &runtime, const Tensor &ids) const {
+    auto hidden = embed_tokens_->forward(runtime, ids);
+    return detail::run_mul_scalar_buf(runtime, hidden, embed_scale_buf_);
+}
+
+std::optional<Tensor> Gemma4TextModel::compute_per_layer_inputs(
+    Runtime &runtime, const Tensor &ids, const Tensor &scaled_embeds) const {
+    if (cfg_.hidden_size_per_layer_input == 0) {
+        return std::nullopt;
     }
-    const auto &ids = input.input_ids.value();
     const size_t bsz = ids->size(0);
     const size_t seq_len = ids->size(1);
+    const size_t ple_dim = cfg_.hidden_size_per_layer_input;
+    const size_t ple_rows = bsz * seq_len * cfg_.num_hidden_layers;
+    auto ple_tok = embed_tokens_per_layer_->forward(runtime, ids);
+    ple_tok = detail::run_mul_scalar_buf(runtime, ple_tok, ple_embed_scale_buf_)->view({ple_rows, ple_dim});
+    Tensor scaled_mut = scaled_embeds;
+    auto proj = per_layer_model_projection_->forward(runtime, scaled_mut);
+    proj = detail::run_mul_scalar_buf(runtime, proj, ple_proj_scale_buf_)->view({ple_rows, ple_dim});
+    proj = per_layer_projection_norm_->forward(runtime, proj);
+    return detail::run_mul_scalar_buf(runtime, detail::run_add(runtime, proj, ple_tok), ple_combine_scale_buf_)
+        ->view({bsz, seq_len, cfg_.num_hidden_layers, ple_dim});
+}
+
+Tensor Gemma4TextModel::forward_from_embeds(
+    Runtime &runtime,
+    Tensor hidden,
+    const std::optional<Tensor> &per_layer_inputs,
+    const infinilm::InfinilmModel::Input &input,
+    global_state::ForwardContext &forward_context,
+    const std::vector<std::pair<size_t, size_t>> *vision_ranges) const {
+    const size_t bsz = hidden->size(0);
+    const size_t seq_len = hidden->size(1);
     const size_t past_len = read_past_len(runtime, input.past_sequence_lengths);
-
-    auto hidden = embed_tokens_->forward(runtime, ids);
-    hidden = detail::run_mul_scalar_buf(runtime, hidden, embed_scale_buf_);
-
-    // 预计算 PLE 每层输入 [bsz, seq_len, num_layers, ple_dim]（在 2D 上做 Norm/Add/Mul 以兼容 MetaX slot 0）
-    std::optional<Tensor> per_layer_inputs;
-    if (cfg_.hidden_size_per_layer_input > 0) {
-        const size_t ple_dim = cfg_.hidden_size_per_layer_input;
-        const size_t ple_rows = bsz * seq_len * cfg_.num_hidden_layers;
-        auto ple_tok = embed_tokens_per_layer_->forward(runtime, ids);
-        ple_tok = detail::run_mul_scalar_buf(runtime, ple_tok, ple_embed_scale_buf_)->view({ple_rows, ple_dim});
-        auto proj = per_layer_model_projection_->forward(runtime, hidden);
-        proj = detail::run_mul_scalar_buf(runtime, proj, ple_proj_scale_buf_)->view({ple_rows, ple_dim});
-        proj = per_layer_projection_norm_->forward(runtime, proj);
-        per_layer_inputs = detail::run_mul_scalar_buf(runtime, detail::run_add(runtime, proj, ple_tok), ple_combine_scale_buf_)
-                               ->view({bsz, seq_len, cfg_.num_hidden_layers, ple_dim});
-    }
 
     // 构造扁平 pos_ids [bsz * seq_len]（Decode 阶段必须加上 past_len 位置偏移）
     Tensor pos_ids;
@@ -214,6 +223,7 @@ Tensor Gemma4TextModel::forward(const infinilm::InfinilmModel::Input &input,
         auto host_t = Tensor::from_blob(pos_host.data(), {bsz * seq_len}, DataType::kInt64, Device(Device::Type::kCpu, 0));
         pos_ids = Tensor::empty(runtime, {bsz * seq_len}, DataType::kInt64);
         pos_ids->copy_from(runtime, host_t);
+        runtime.syncStream();
     }
 
     std::unordered_map<std::string, std::pair<Tensor, Tensor>> shared_kv_states;
@@ -229,9 +239,21 @@ Tensor Gemma4TextModel::forward(const infinilm::InfinilmModel::Input &input,
         hidden = layers_[i]->forward(
             runtime, hidden, pos_ids, cs,
             pli_slice ? &(*pli_slice) : nullptr,
-            shared_kv_states, past_len, forward_context);
+            shared_kv_states, past_len, forward_context, vision_ranges);
     }
     return norm_->forward(runtime, hidden);
+}
+
+Tensor Gemma4TextModel::forward(const infinilm::InfinilmModel::Input &input,
+                                global_state::ForwardContext &forward_context) const {
+    auto &runtime = forward_context.require_runtime();
+    if (!input.input_ids.has_value()) {
+        throw std::invalid_argument("Gemma4TextModel requires input_ids");
+    }
+    const auto &ids = input.input_ids.value();
+    auto hidden = embed_tokens_scaled(runtime, ids);
+    auto per_layer_inputs = compute_per_layer_inputs(runtime, ids, hidden);
+    return forward_from_embeds(runtime, std::move(hidden), per_layer_inputs, input, forward_context, nullptr);
 }
 
 } // namespace infinilm::models::gemma4

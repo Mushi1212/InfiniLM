@@ -193,17 +193,35 @@ class Gemma4Processor(BasicLLMProcessor):
             )
         return pixel_values_list, tgt_sizes_list
 
+    @staticmethod
+    def _normalize_raw_audio(item: Any, target_sr: int = 16000) -> torch.Tensor:
+        """统一音频原始输入（(waveform, sr) 元组或 1D/2D Tensor/ndarray）为 16kHz 单声道 [1, N] float32 Tensor。"""
+        if isinstance(item, tuple) and len(item) == 2:
+            waveform, sr = item
+        else:
+            waveform, sr = item, target_sr
+        if isinstance(waveform, np.ndarray):
+            waveform = torch.from_numpy(waveform)
+        elif not isinstance(waveform, torch.Tensor):
+            waveform = torch.as_tensor(waveform)
+        waveform = waveform.to(torch.float32)
+        if waveform.ndim == 1:
+            waveform = waveform.unsqueeze(0)
+        elif waveform.ndim == 2 and waveform.shape[0] > 1:
+            waveform = waveform.mean(dim=0, keepdim=True)
+        if int(sr) != target_sr:
+            import torchaudio
+
+            waveform = torchaudio.functional.resample(waveform, int(sr), target_sr)
+        return waveform
+
     def _preprocess_audios_fallback(self, audios: list[Any]) -> list[torch.Tensor]:
         """Standalone log-mel spectrogram extractor (128 bins, 16kHz, 10ms hop)."""
         import torchaudio
 
         feats: list[torch.Tensor] = []
         for item in audios:
-            waveform, sr = item
-            if sr != 16000:
-                waveform = torchaudio.functional.resample(waveform, sr, 16000)
-            if waveform.ndim == 2 and waveform.shape[0] > 1:
-                waveform = waveform.mean(dim=0, keepdim=True)
+            waveform = self._normalize_raw_audio(item, target_sr=16000)
             mel = torchaudio.compliance.kaldi.fbank(
                 waveform,
                 num_mel_bins=128,
@@ -244,7 +262,14 @@ class Gemma4Processor(BasicLLMProcessor):
             if images:
                 media_kwargs["images"] = images
             if audios:
-                media_kwargs["audio"] = audios
+                # HF AutoProcessor 期望 1D float32 numpy 波形数组（16kHz），与 _load_audio 的 (2D Tensor, sr) 统一转换
+                media_kwargs["audio"] = [
+                    self._normalize_raw_audio(a, target_sr=16000)
+                    .squeeze(0)
+                    .cpu()
+                    .numpy()
+                    for a in audios
+                ]
             results = self.processor(
                 text=prompt,
                 return_tensors=return_tensors or "pt",
