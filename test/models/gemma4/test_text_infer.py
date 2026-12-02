@@ -1,4 +1,4 @@
-"""Gemma 4 纯文本推理单测：含参考真值校验、MetaX C500 端到端对齐与零 CPU fallback 审计。"""
+"""Gemma 4 纯文本推理单测：含参考真值校验、MetaX Prefill+Decode 自回归对齐与零 CPU fallback 审计。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from safetensors.torch import load_file
 
 def assert_no_cpu_fallback(trace_text: str) -> None:
     cpu_ops = re.findall(
-        r'(?i).*"device_type"\s*:\s*"cpu".*|(?i).*device\s*=\s*cpu.*', trace_text
+        r'(?i)(?:.*"device_type"\s*:\s*"cpu".*|.*device\s*=\s*cpu.*)', trace_text
     )
     if cpu_ops:
         raise AssertionError(
@@ -42,6 +42,12 @@ class TestGemma4TextInfer(unittest.TestCase):
             )
             self.assertEqual(truth["logits"].ndim, 3)
             self.assertTrue(torch.isfinite(truth["logits"]).all())
+            if "greedy_decode_tokens" in truth:
+                self.assertGreaterEqual(len(truth["greedy_decode_tokens"]), 1)
+                self.assertEqual(
+                    int(truth["greedy_decode_tokens"][0]),
+                    int(truth["greedy_next_token"]),
+                )
 
     def test_metax_text_forward_alignment(self) -> None:
         import infinilm._core as core
@@ -62,7 +68,9 @@ class TestGemma4TextInfer(unittest.TestCase):
                 truth = torch.load(
                     f"{mdir}/reference_truth.pt", map_location="cpu", weights_only=False
                 )
-                ref_tok = int(truth["greedy_next_token"])
+                ref_tokens = list(
+                    truth.get("greedy_decode_tokens", [int(truth["greedy_next_token"])])
+                )
 
                 engine = InferEngine(
                     mdir,
@@ -80,6 +88,7 @@ class TestGemma4TextInfer(unittest.TestCase):
                 engine.load_state_dict(sd, strict=True)
                 engine.process_weights_after_loading()
 
+                # 1. Prefill 阶段
                 ids = truth["input_ids"].to(torch.int64)
                 seq_len = ids.shape[1]
                 pos = torch.arange(seq_len, dtype=torch.int64).unsqueeze(0)
@@ -105,9 +114,46 @@ class TestGemma4TextInfer(unittest.TestCase):
                 got_tok = int(out_np.reshape(-1)[-1])
                 self.assertEqual(
                     got_tok,
-                    ref_tok,
-                    f"{name}: greedy token mismatch (got={got_tok}, ref={ref_tok})",
+                    int(ref_tokens[0]),
+                    f"{name}: prefill greedy token mismatch (got={got_tok}, ref={ref_tokens[0]})",
                 )
+
+                # 2. 多步自回归 Decode 阶段（验证 KV Cache 读写、RoPE 偏移、KV Sharing 与 Sliding Window）
+                past_len = seq_len
+                cur_tok = got_tok
+                for step_idx in range(1, len(ref_tokens)):
+                    dec_ids = torch.tensor([[cur_tok]], dtype=torch.int64)
+                    dec_pos = torch.tensor([[past_len]], dtype=torch.int64)
+                    dec_out = engine.forward(
+                        input_ids=core.from_torch(dec_ids),
+                        position_ids=core.from_torch(dec_pos),
+                        past_kv_lengths=core.from_torch(
+                            torch.tensor([past_len], dtype=torch.int32)
+                        ),
+                        total_kv_lengths=core.from_torch(
+                            torch.tensor([past_len + 1], dtype=torch.int32)
+                        ),
+                        input_offsets=core.from_torch(
+                            torch.tensor([0, 1], dtype=torch.int32)
+                        ),
+                        temperature=1.0,
+                        top_k=1,
+                        top_p=1.0,
+                    )
+                    dec_np = (
+                        dec_out.to_numpy()
+                        if hasattr(dec_out, "to_numpy")
+                        else core.to_numpy(dec_out)
+                    )
+                    cur_tok = int(dec_np.reshape(-1)[-1])
+                    self.assertEqual(
+                        cur_tok,
+                        int(ref_tokens[step_idx]),
+                        f"{name}: decode step {step_idx} mismatch "
+                        f"(got={cur_tok}, ref={ref_tokens[step_idx]})",
+                    )
+                    past_len += 1
+
                 del engine
 
 

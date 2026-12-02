@@ -2,7 +2,7 @@
 
 > **分支**：`fb-0`（文档与阶段性代码备份；最终交付前需 rebase 至主办方指定最新主干并合入 `2026-fall-Mushi1212-1`）  
 > **验证环境**：MoArk MetaX C500（`xcore1000`，`metax: 1`，32 GB sGPU，MACA 3.3.0，PyTorch 2.8.0 ABI=1）  
-> **最后更新**：2026-12-01
+> **最后更新**：2026-12-02
 
 ---
 
@@ -18,9 +18,14 @@
 ### M1：纯文本主干与配置驱动核心（MetaX C500 已验证对齐）
 - ✅ **统一配置驱动解析（`csrc/models/gemma4/gemma4_config.{hpp,cpp}`）**：覆盖 `layer_types`、异构 `head_dim`（256/512）、`num_global_key_value_heads`、`attention_k_eq_v`、`num_kv_shared_layers`、`use_double_wide_mlp`、PLE、MoE、Vision/Audio 开关。
 - ✅ **权重契约与严格加载（`csrc/models/gemma4/gemma4_checkpoint.{hpp,cpp}`）**：覆盖 `tie_word_embeddings` 无 `lm_head.weight`、KV 共享省 K/V、`k_eq_v` 省 `v_proj`、E2B 双倍宽 MLP 与 31B/26B-A4B 无音频隔离。
-- ✅ **MetaX 设备侧文本前向（`csrc/models/gemma4/gemma4_for_conditional_generation.{hpp,cpp}`）**：
-  - 实现 Scaled Embedding、Hybrid Sliding/Full Attention（设备侧 `Fill`/`Triu`/`Tril`/`Add` 滑动窗口掩码）、`p-RoPE`、Unified `K=V`、KV 跨层共享、双倍宽 MLP、PLE 门控残差、`layer_scalar`、异构分层 `reset_cache` 与共享 `lm_head`。
-  - **E2B / E4B / 31B 迷你模型 MetaX C500 数值对齐全部 PASS**，且 `INFINI_OPS_TRACE_CALLS=1` 审计：**470 次 MetaX slot 0 调用，0 次 CPU fallback**。
+- ✅ **MetaX 设备侧文本模块化拆分与多模态/MoE 骨架（`csrc/models/gemma4/`）**：
+  - 按赛题 6 节规范完成代码拆分与骨架占位：`gemma4_attention.{hpp,cpp}`、`gemma4_text.{hpp,cpp}`、`gemma4_vision.{hpp,cpp}`、`gemma4_audio.{hpp,cpp}`、`gemma4_moe.{hpp,cpp}`、`gemma4_for_conditional_generation.{hpp,cpp}`。
+  - 实现 Scaled Embedding、Hybrid Sliding/Full Attention（设备侧 `Fill`/`Triu`/`Tril`/`Add` 滑动窗口掩码）、`p-RoPE`、Unified `K=V`、KV 跨层共享、双倍宽 MLP、PLE 门控残差、`layer_scalar`、异构分层 `reset_cache`（修复 `k_eq_v` V Cache 独立分配）与共享 `lm_head`。
+  - **Prefill + 多步自回归 Decode KV Cache（`csrc/models/gemma4/gemma4_attention.cpp` & `gemma4_text.cpp`）**：实现 `read_past_len`、`past_len + s` RoPE 位置偏移、设备侧 `Copy` 写入 KV Cache、Decode Sliding Window 切片读取与 KV Sharing 复用，并在无卡环境完成远程编译安装与非 GPU 单测回归（10 pass, 4 MetaX tests skipped）。
+  - **E2B / E4B / 31B 迷你模型 MetaX C500 Prefill 数值对齐已验证 PASS**，且 `INFINI_OPS_TRACE_CALLS=1` 审计：**470 次 MetaX slot 0 调用，0 次 CPU fallback**。
+- ✅ **端到端完整权重推理脚本与多步自回归测试**：
+  - 新增 `examples/gemma4_generate.py`（支持单/多 shard safetensors 过滤加载、Chat Template、Prefill + Decode 流式自回归与 TTFT / tok/s 统计）。
+  - 扩展 `test/models/gemma4/export_mini_truth.py` 与 `test_text_infer.py`，新增 Prefill + 5 步自回归 `greedy_decode_tokens` 真值对齐用例。
 
 ### M2 前置：Python 多模态与音频透传链路
 - ✅ **音频输入加载与透传**：补齐 `python/infinilm/multimodal/multimodal.py`（含零依赖 WAV 字节解析），并在 `InfinilmModel::Input`、`RankWorker::Input`、`InferEngine` 与 `pybind11` 中新增可选 `audio_features`/`audio_bound`/`audio_req_ids`。
@@ -35,7 +40,7 @@
 ## 二、未完成任务（❌）
 
 ### M1 增量完善
-- ❌ **Decode 阶段（`seq_len == 1`）KV Cache 读写与连续生成验证**：当前已完成 Prefill 阶段全链路与单步对齐，需补齐多步自回归 decode 的 `kv_cache` 写入/读取与 `past_len` 滑动窗口偏移，并验证多步 greedy 生成与 HF 一致。
+- ❌ **有卡环境真机运行 Decode 对齐与 `INFINI_OPS_TRACE_CALLS=1` 审计**：C++ Decode KV Cache 代码与多步自回归单测已就绪并编译通过，待切回有卡容器运行 `test_text_infer.py` 验证 MetaX 真机多步自回归对齐与 0 CPU fallback。
 - ❌ **FP32 `final_logit_softcapping`**：当前为避免 BF16 下 `2*cap*sigmoid(2x/cap)-cap` 的抵消误差已旁路（不影响 greedy argmax），待在 `InfiniOps` 补齐 FP32 `Tanh` 后恢复完整 softcapping。
 
 ### M2：视觉与音频编码器 C++ 前向（入围必选）

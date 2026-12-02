@@ -490,12 +490,21 @@ def main() -> None:
         weights = build_mini_weights(cfg)
         save_file(weights, str(mdir / "model.safetensors"))
         layer_outs, logits = forward_text_reference(cfg, weights, input_ids)
+        first_tok = int(logits[0, -1].argmax().item())
+        decode_tokens = [first_tok]
+        cur_ids = input_ids.clone()
+        for _ in range(5):
+            nxt = torch.tensor([[decode_tokens[-1]]], dtype=torch.long)
+            cur_ids = torch.cat([cur_ids, nxt], dim=1)
+            _, step_logits = forward_text_reference(cfg, weights, cur_ids)
+            decode_tokens.append(int(step_logits[0, -1].argmax().item()))
         torch.save(
             {
                 "input_ids": input_ids,
                 "layer_outputs": layer_outs,
                 "logits": logits,
-                "greedy_next_token": int(logits[0, -1].argmax().item()),
+                "greedy_next_token": first_tok,
+                "greedy_decode_tokens": decode_tokens,
             },
             mdir / "reference_truth.pt",
         )
