@@ -33,6 +33,78 @@ def _find_token_bounds(token_ids: list[int], target_token_id: int) -> list[list[
     return bounds
 
 
+def _has_value(val: Any) -> bool:
+    """安全判空：避免对多元素 torch.Tensor / np.ndarray 直接布尔求值抛出 RuntimeError。"""
+    if val is None:
+        return False
+    if isinstance(val, torch.Tensor):
+        return val.numel() > 0
+    if isinstance(val, np.ndarray):
+        return val.size > 0
+    return len(val) > 0
+
+
+def _normalize_image_tensors(
+    pvs: Any, tgts: Any, patch_size: int, dtype: torch.dtype
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """统一 HF AutoProcessor 与 fallback 路径的图像格式：每项为 [1, 3, H, W] 与 [H_p, W_p]。"""
+    pv_out: list[torch.Tensor] = []
+    if isinstance(pvs, torch.Tensor):
+        if pvs.ndim == 4:
+            pv_out = [pvs[i : i + 1].to(dtype) for i in range(pvs.shape[0])]
+        elif pvs.ndim == 3:
+            pv_out = [pvs.unsqueeze(0).to(dtype)]
+        else:
+            raise ValueError(f"Unsupported pixel_values tensor ndim={pvs.ndim}")
+    else:
+        for pv in pvs:
+            t = pv if isinstance(pv, torch.Tensor) else torch.as_tensor(pv)
+            if t.ndim == 3:
+                t = t.unsqueeze(0)
+            pv_out.append(t.to(dtype))
+
+    tgt_out: list[torch.Tensor] = []
+    if _has_value(tgts):
+        if isinstance(tgts, torch.Tensor):
+            if tgts.ndim == 2:
+                tgt_out = [tgts[i].to(torch.int64) for i in range(tgts.shape[0])]
+            elif tgts.ndim == 1:
+                tgt_out = [tgts.to(torch.int64)]
+        else:
+            tgt_out = [
+                (x if isinstance(x, torch.Tensor) else torch.as_tensor(x)).to(
+                    torch.int64
+                )
+                for x in tgts
+            ]
+    if len(tgt_out) < len(pv_out):
+        for pv in pv_out[len(tgt_out) :]:
+            h, w = int(pv.shape[-2]), int(pv.shape[-1])
+            tgt_out.append(
+                torch.tensor([h // patch_size, w // patch_size], dtype=torch.int64)
+            )
+    return pv_out, tgt_out
+
+
+def _normalize_audio_tensors(afs: Any, dtype: torch.dtype) -> list[torch.Tensor]:
+    """统一 HF AutoProcessor 与 fallback 路径的音频特征：每项为 2D [T, C] Tensor。"""
+    af_out: list[torch.Tensor] = []
+    if isinstance(afs, torch.Tensor):
+        if afs.ndim == 3:
+            af_out = [afs[i].to(dtype) for i in range(afs.shape[0])]
+        elif afs.ndim == 2:
+            af_out = [afs.to(dtype)]
+        else:
+            raise ValueError(f"Unsupported input_features tensor ndim={afs.ndim}")
+    else:
+        for af in afs:
+            t = af if isinstance(af, torch.Tensor) else torch.as_tensor(af)
+            if t.ndim == 3 and t.shape[0] == 1:
+                t = t.squeeze(0)
+            af_out.append(t.to(dtype))
+    return af_out
+
+
 class Gemma4Processor(BasicLLMProcessor):
     """Gemma 4 多模态处理器：兼容 transformers 4.x/5.x，统一处理文本、动态分辨率图像与变长音频。"""
 
@@ -94,6 +166,8 @@ class Gemma4Processor(BasicLLMProcessor):
         side_unit = self.patch_size * self.pooling_kernel_size
 
         for img in images:
+            if getattr(img, "mode", None) != "RGB":
+                img = img.convert("RGB")
             w, h = img.size
             target_px = max_patches * (self.patch_size**2)
             scale = math.sqrt(target_px / max(1, w * h))
@@ -211,10 +285,14 @@ class Gemma4Processor(BasicLLMProcessor):
             for req_idx, req in enumerate(scheduler_output.requests):
                 proc = getattr(req, "processed_inputs", None) or {}
                 toks = list(req.input_ids)
-                if proc.get("pixel_values"):
+                if _has_value(proc.get("pixel_values")):
                     bounds = _find_token_bounds(toks, self.image_token_id)
-                    pvs = proc["pixel_values"]
-                    tgts = proc.get("tgt_sizes", [])
+                    pvs, tgts = _normalize_image_tensors(
+                        proc["pixel_values"],
+                        proc.get("tgt_sizes"),
+                        self.patch_size,
+                        self.dtype,
+                    )
                     for idx, pv in enumerate(pvs):
                         pv_list.append(pv)
                         if idx < len(tgts):
@@ -224,9 +302,9 @@ class Gemma4Processor(BasicLLMProcessor):
                                 torch.tensor([bounds[idx]], dtype=torch.int64)
                             )
                         img_req_ids.append(req_idx)
-                if proc.get("input_features"):
+                if _has_value(proc.get("input_features")):
                     abounds = _find_token_bounds(toks, self.audio_token_id)
-                    afs = proc["input_features"]
+                    afs = _normalize_audio_tensors(proc["input_features"], self.dtype)
                     for idx, af in enumerate(afs):
                         af_list.append(af)
                         if idx < len(abounds):
@@ -250,6 +328,7 @@ class Gemma4Processor(BasicLLMProcessor):
             return model_inputs
 
         if isinstance(scheduler_output, SchedulerOutput):
+            # TODO(M2/Paged): 当前 Gemma 4 仅走 StaticSchedulerOutput；若后续接入动态调度多模态，需在此同步透传 pixel_values / audio_features
             return super().build_model_inputs(scheduler_output, **kwargs)
 
         raise TypeError(f"Unsupported scheduler_output type: {type(scheduler_output)}")

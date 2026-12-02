@@ -53,6 +53,32 @@ class TestGemma4ImageInfer(unittest.TestCase):
             self.assertEqual(int(tgt[0]) * proc.patch_size, pv.shape[2])
             self.assertEqual(int(tgt[1]) * proc.patch_size, pv.shape[3])
 
+        # 覆盖 RGBA PNG 边界：必须转为 RGB 3 通道，不能输出 4 通道或崩溃
+        rgba_img = Image.new("RGBA", (32, 32), (64, 128, 192, 255))
+        rgba_pvs, rgba_tgts = proc._preprocess_images_fallback([rgba_img])
+        self.assertEqual(len(rgba_pvs), 1)
+        self.assertEqual(rgba_pvs[0].shape[1], 3)
+        self.assertEqual(len(rgba_tgts), 1)
+
+    def test_hf_tensor_normalization_no_bool_ambiguity(self) -> None:
+        import torch
+        from infinilm.processors.gemma4_processor import (
+            _has_value,
+            _normalize_image_tensors,
+        )
+
+        # 验证多元素 Tensor 判空不抛 RuntimeError，且 [N, 3, H, W] 统一规范为 list[[1, 3, H, W]] + tgt_sizes
+        batched = torch.zeros((2, 3, 32, 32), dtype=torch.float32)
+        self.assertTrue(_has_value(batched))
+        self.assertFalse(_has_value(torch.empty((0, 3, 32, 32))))
+        pvs, tgts = _normalize_image_tensors(batched, None, 16, torch.bfloat16)
+        self.assertEqual(len(pvs), 2)
+        self.assertEqual(len(tgts), 2)
+        for pv, tgt in zip(pvs, tgts):
+            self.assertEqual(tuple(pv.shape), (1, 3, 32, 32))
+            self.assertEqual(pv.dtype, torch.bfloat16)
+            self.assertEqual(tgt.tolist(), [2, 2])
+
     def test_metax_image_forward_alignment(self) -> None:
         import infinilm._core as core
 
