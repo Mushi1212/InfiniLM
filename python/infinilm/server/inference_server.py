@@ -302,7 +302,7 @@ class InferenceServer:
                     data["messages"] = [{"role": "user", "content": data.get("prompt")}]
 
             # Normalize messages to handle multimodal content (list format)
-            data["messages"] = data.get("messages", [])
+            data["messages"] = self._normalize_messages(data.get("messages", []))
 
             try:
                 data, schemas, choice = prepare_agent_request(
@@ -381,19 +381,40 @@ class InferenceServer:
 
             content = msg.get("content")
             if isinstance(content, list):
-                # Extract text from multimodal content list
-                text_parts = []
-                for part in content:
-                    if isinstance(part, dict):
-                        if part.get("type") == "text" and "text" in part:
-                            text_parts.append(part["text"])
+                has_media = any(
+                    isinstance(part, dict)
+                    and part.get("type")
+                    in (
+                        "image_url",
+                        "audio_url",
+                        "video_url",
+                        "image",
+                        "audio",
+                        "video",
+                    )
+                    for part in content
+                )
+                normalized_msg = msg.copy()
+                if has_media:
+                    # Preserve multimodal parts (image_url / audio_url / video_url) for downstream processor dispatch
+                    cleaned_parts = []
+                    for part in content:
+                        if isinstance(part, dict):
+                            cleaned_parts.append(part)
+                        elif isinstance(part, str):
+                            cleaned_parts.append({"type": "text", "text": part})
+                    normalized_msg["content"] = cleaned_parts
+                else:
+                    # Text-only list content: join into string for backward compatibility with pure-text models
+                    text_parts = []
+                    for part in content:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            text_parts.append(str(part.get("text", "")))
                         elif isinstance(part, str):
                             text_parts.append(part)
-                    elif isinstance(part, str):
-                        text_parts.append(part)
-                # Join all text parts
-                normalized_msg = msg.copy()
-                normalized_msg["content"] = "".join(text_parts) if text_parts else ""
+                    normalized_msg["content"] = (
+                        "".join(text_parts) if text_parts else ""
+                    )
                 normalized.append(normalized_msg)
             else:
                 normalized.append(msg)

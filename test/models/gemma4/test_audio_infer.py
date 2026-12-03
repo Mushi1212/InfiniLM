@@ -278,6 +278,11 @@ def _hf_ref_gemma4_audio_text_logits(
     embed_w = weights["model.language_model.embed_tokens.weight"]
     hidden = F.embedding(llm_ids, embed_w) * math.sqrt(h_dim)
 
+    for mel, (st, en) in zip(mels, audio_bounds):
+        aud_emb = _hf_ref_audio_encode(cfg, weights, mel)
+        assert aud_emb.shape[0] == en - st
+        hidden[0, st:en, :] = aud_emb
+
     ple_dim = tc.get("hidden_size_per_layer_input", 0) or 0
     per_layer_inputs = None
     if ple_dim > 0:
@@ -294,11 +299,6 @@ def _hf_ref_gemma4_audio_text_logits(
             eps,
         )
         per_layer_inputs = (proj + ple_tok) * (2.0**-0.5)
-
-    for mel, (st, en) in zip(mels, audio_bounds):
-        aud_emb = _hf_ref_audio_encode(cfg, weights, mel)
-        assert aud_emb.shape[0] == en - st
-        hidden[0, st:en, :] = aud_emb
 
     seq_len = input_ids.shape[1]
     kv_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}

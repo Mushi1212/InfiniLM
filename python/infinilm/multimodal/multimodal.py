@@ -49,8 +49,96 @@ def _load_wav_bytes(audio_data: bytes):
     return torch.from_numpy(arr.copy()), sr
 
 
+def _decode_audio_generic(source, fmt=None):
+    """通用音频解码（支持 MP3/WAV/FLAC 等）：优先 PyAV，依次回退 soundfile 与 torchaudio。"""
+    import numpy as np
+    import torch
+
+    # 1. PyAV（内置 FFmpeg 解码器，支持 MP3/WAV/FLAC/OGG 等全部常见格式）
+    try:
+        import av
+
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        with av.open(source, format=fmt) as container:
+            stream = next((s for s in container.streams if s.type == "audio"), None)
+            if stream is None:
+                raise ValueError("No audio stream found in input")
+            sample_rate = int(stream.rate)
+            resampler = av.audio.resampler.AudioResampler(format="fltp")
+            chunks = []
+            for frame in container.decode(stream):
+                for rf in resampler.resample(frame):
+                    arr = rf.to_ndarray()  # [C, N] float32 in [-1, 1]
+                    if arr.ndim == 1:
+                        arr = arr[None, :]
+                    chunks.append(arr)
+            if not chunks:
+                return torch.zeros((1, 0), dtype=torch.float32), sample_rate
+            wav = np.concatenate(chunks, axis=1).astype(np.float32, copy=False)
+            return torch.from_numpy(wav.copy()), sample_rate
+    except ImportError:
+        pass
+
+    # 2. soundfile
+    try:
+        import soundfile as sf
+
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        data, sample_rate = sf.read(source, dtype="float32", always_2d=True)
+        return torch.from_numpy(data.T.copy()), int(sample_rate)
+    except Exception:
+        pass
+
+    # 3. torchaudio
+    import torchaudio
+
+    if isinstance(source, BytesIO):
+        source.seek(0)
+    waveform, sample_rate = torchaudio.load(source, format=fmt)
+    return waveform, int(sample_rate)
+
+
+def _standardize_audio_waveform(waveform, sample_rate: int, target_sr: int = 16000):
+    """按 Gemma 4 标准预处理音频：float32 归一化到 [-1, 1] → 转单声道（取均值）→ 重采样至 16 kHz。"""
+    import numpy as np
+    import torch
+
+    if isinstance(waveform, np.ndarray):
+        orig_dtype = waveform.dtype
+        wav = torch.from_numpy(waveform)
+        if np.issubdtype(orig_dtype, np.integer):
+            info = np.iinfo(orig_dtype)
+            wav = wav.to(torch.float32) / float(max(abs(info.min), info.max))
+        else:
+            wav = wav.to(torch.float32)
+    elif isinstance(waveform, torch.Tensor):
+        if not waveform.is_floating_point():
+            info = torch.iinfo(waveform.dtype)
+            wav = waveform.to(torch.float32) / float(max(abs(info.min), info.max))
+        else:
+            wav = waveform.to(torch.float32)
+    else:
+        wav = torch.as_tensor(waveform, dtype=torch.float32)
+
+    if wav.ndim == 1:
+        wav = wav.unsqueeze(0)
+    elif wav.ndim == 2 and wav.shape[0] > 1:
+        wav = wav.mean(dim=0, keepdim=True)
+
+    wav = wav.clamp(-1.0, 1.0)
+    sr = int(sample_rate)
+    if sr != target_sr and wav.shape[-1] > 0:
+        import torchaudio
+
+        wav = torchaudio.functional.resample(wav, sr, target_sr)
+        sr = target_sr
+    return wav.contiguous(), sr
+
+
 def _load_audio(audio_url):
-    """加载本地路径、预解码元组/数组或 data:audio base64 音频输入。"""
+    """加载本地路径、预解码元组/数组或 data:audio base64 音频输入，统一标准化为 16 kHz 单声道 float32。"""
     if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
         try:
             header, encoded = audio_url.split(",", 1)
@@ -64,34 +152,31 @@ def _load_audio(audio_url):
 
         audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
         if audio_data[:4] == b"RIFF":
-            return _load_wav_bytes(audio_data), audio_id
-        import torchaudio
-
-        fmt = header.split(";", 1)[0].split("/", 1)[-1] or None
-        waveform, sample_rate = torchaudio.load(BytesIO(audio_data), format=fmt)
-        return (waveform, sample_rate), audio_id
+            wav, sr = _load_wav_bytes(audio_data)
+        else:
+            fmt = header.split(";", 1)[0].split("/", 1)[-1] or None
+            wav, sr = _decode_audio_generic(BytesIO(audio_data), fmt=fmt)
+        return _standardize_audio_waveform(wav, sr, target_sr=16000), audio_id
 
     if isinstance(audio_url, tuple) and len(audio_url) == 2:
-        return audio_url, f"preloaded_audio:{id(audio_url)}"
+        wav, sr = audio_url
+        return _standardize_audio_waveform(
+            wav, sr, target_sr=16000
+        ), f"preloaded_audio:{id(audio_url)}"
 
     if not isinstance(audio_url, str):
-        import torch
-
-        return (
-            torch.as_tensor(audio_url, dtype=torch.float32),
-            16000,
+        return _standardize_audio_waveform(
+            audio_url, 16000, target_sr=16000
         ), f"preloaded_audio:{id(audio_url)}"
 
     with open(audio_url, "rb") as f:
         head = f.read(4)
     if head == b"RIFF":
         with open(audio_url, "rb") as f:
-            return _load_wav_bytes(f.read()), audio_url
-
-    import torchaudio
-
-    waveform, sample_rate = torchaudio.load(audio_url)
-    return (waveform, sample_rate), audio_url
+            wav, sr = _load_wav_bytes(f.read())
+    else:
+        wav, sr = _decode_audio_generic(audio_url)
+    return _standardize_audio_waveform(wav, sr, target_sr=16000), audio_url
 
 
 def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
