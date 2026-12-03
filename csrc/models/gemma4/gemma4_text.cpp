@@ -114,16 +114,27 @@ Tensor Gemma4TextDecoderLayer::forward(
     attn_out = post_attention_layernorm_->forward(runtime, attn_out);
     auto h = detail::run_add(runtime, residual, attn_out);
 
-    // 2. MLP 块（gelu_pytorch_tanh + 门控乘法；E2B KV 共享层自动走双倍宽度）
+    // 2. MLP / MoE 块（对齐 HF Gemma4TextDecoderLayer：Dense 与 MoE 严格隔离，Shared Expert 不送入路由）
     residual = h;
     auto x_ff = pre_feedforward_layernorm_->forward(runtime, h);
     auto gate = detail::run_gelu_tanh(runtime, gate_proj_->forward(runtime, x_ff));
     auto up = up_proj_->forward(runtime, x_ff);
     auto mlp_mid = detail::run_mul(runtime, gate, up);
     auto mlp_out = down_proj_->forward(runtime, mlp_mid);
+
+    if (enable_moe_ && moe_) {
+        // Shared Expert 分支：post_feedforward_layernorm_1(mlp(pre_feedforward_layernorm(residual)))
+        auto h_shared = post_feedforward_layernorm_1_->forward(runtime, mlp_out);
+        // Routed Experts 分支：Router 接收未 Norm 的 residual，Experts 接收 pre_feedforward_layernorm_2(residual)
+        auto x_moe = pre_feedforward_layernorm_2_->forward(runtime, residual);
+        auto h_moe = moe_->forward(runtime, residual, x_moe);
+        h_moe = post_feedforward_layernorm_2_->forward(runtime, h_moe);
+        // 双分支相加后统一过 post_feedforward_layernorm 与残差相加
+        mlp_out = detail::run_add(runtime, h_shared, h_moe);
+    }
+
     mlp_out = post_feedforward_layernorm_->forward(runtime, mlp_out);
     h = detail::run_add(runtime, residual, mlp_out);
-    (void)enable_moe_;
 
     // 3. PLE 门控残差（仅 E2B / E4B）
     if (enable_ple_ && per_layer_input != nullptr) {
