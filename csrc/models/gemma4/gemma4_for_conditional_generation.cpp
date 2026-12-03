@@ -131,7 +131,6 @@ Tensor Gemma4Model::forward(const infinilm::InfinilmModel::Input &input,
     runtime.syncStream();
 
     auto hidden = language_model_->embed_tokens_scaled(runtime, llm_ids);
-    auto per_layer_inputs = language_model_->compute_per_layer_inputs(runtime, llm_ids, hidden);
 
     std::vector<std::pair<size_t, size_t>> vision_ranges;
     const auto dev_type = runtime.device().type();
@@ -246,6 +245,10 @@ Tensor Gemma4Model::forward(const infinilm::InfinilmModel::Input &input,
                 aud_embeds, false, dst_slot);
         }
     }
+
+    // 对齐 HF Gemma4Model.forward + Gemma4TextModel.project_per_layer_inputs：
+    // embed_tokens_per_layer 使用 pad_token_id=0 的 llm_ids，而 per_layer_model_projection 必须投影拼接多模态软 token 后的 hidden
+    auto per_layer_inputs = language_model_->compute_per_layer_inputs(runtime, llm_ids, hidden);
 
     return language_model_->forward_from_embeds(
         runtime, std::move(hidden), per_layer_inputs, input, forward_context,

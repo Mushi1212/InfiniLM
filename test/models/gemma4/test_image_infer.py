@@ -211,6 +211,11 @@ def _hf_ref_gemma4_vision_text_logits(
     embed_w = weights["model.language_model.embed_tokens.weight"]
     hidden = F.embedding(llm_ids, embed_w) * math.sqrt(h_dim)
 
+    for pv, (st, en) in zip(pixel_values, image_bounds):
+        vis_emb = _hf_ref_vision_encode(cfg, weights, pv)
+        assert vis_emb.shape[0] == en - st
+        hidden[0, st:en, :] = vis_emb
+
     ple_dim = tc.get("hidden_size_per_layer_input", 0) or 0
     per_layer_inputs = None
     if ple_dim > 0:
@@ -227,11 +232,6 @@ def _hf_ref_gemma4_vision_text_logits(
             eps,
         )
         per_layer_inputs = (proj + ple_tok) * (2.0**-0.5)
-
-    for pv, (st, en) in zip(pixel_values, image_bounds):
-        vis_emb = _hf_ref_vision_encode(cfg, weights, pv)
-        assert vis_emb.shape[0] == en - st
-        hidden[0, st:en, :] = vis_emb
 
     seq_len = input_ids.shape[1]
     kv_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}

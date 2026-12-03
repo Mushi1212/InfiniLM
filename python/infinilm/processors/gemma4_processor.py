@@ -181,7 +181,9 @@ class Gemma4Processor(BasicLLMProcessor):
                 else:
                     break
 
-            resized = img.resize((new_w, new_h))
+            from PIL import Image
+
+            resized = img.resize((new_w, new_h), resample=Image.Resampling.BICUBIC)
             arr = np.asarray(resized, dtype=np.float32) / 255.0  # [H, W, 3]
             arr = torch.from_numpy(arr).permute(2, 0, 1).to(self.dtype)  # [3, H, W]
             pixel_values_list.append(arr.unsqueeze(0))
