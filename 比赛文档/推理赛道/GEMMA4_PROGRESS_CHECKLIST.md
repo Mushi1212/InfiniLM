@@ -1,8 +1,9 @@
 # Gemma 4（题目 1）开发进度核对清单
 
-> **分支**：`feat-gemma4-decode-kvcache` -> `fb-0`（文档与阶段性代码备份；最终交付前需 rebase 至主办方指定最新主干并合入 `2026-fall-Mushi1212-1`）  
-> **验证环境**：MoArk MetaX C500（`xcore1000`，`metax: 1`，32 GB sGPU，MACA 3.3.0，PyTorch 2.8.0 ABI=1）  
-> **最后更新**：2026-12-02
+> **分支**：`feat-gemma4-decode-kvcache` + `feat-gemma4-m2-multimodal` → `fb-0`（阶段性代码与文档同步分支；最终交付前需 rebase 至主办方指定最新主干并合入 `2026-fall-Mushi1212-1`）  
+> **配套算子分支**：`Mushi1212/InfiniOps@feat/metax-gemma4-ops`（`4192b49`）  
+> **验证环境**：MoArk MetaX C500（`sGPU` 50% Compute / 32 GB VRAM，MACA 3.3.0，PyTorch ABI=1）  
+> **最后更新**：2026-12-03
 
 ---
 
@@ -10,48 +11,46 @@
 
 ### M0：环境基线、调研与架构定稿
 - ✅ **官方 4 款模型配置与权重全量盘点**：拉取 `E2B-it`、`E4B-it`、`31B-it`、`26B-A4B-it` 官方 `config.json` 与 `safetensors` 元数据，定稿 `比赛文档/推理赛道/计划书/gemma4_config_and_weights_spec.md`。
-- ✅ **C500 全栈编译工具链打通**：初始化 `third_party`（`InfiniCore`/`InfiniRT`/`InfiniOps`/`InfiniCCL`/`json`/`spdlog`），完成 `InfiniRT`（CPU+MetaX）、`InfiniOps`（MetaX native slot 0，`ops-config-c500.json`）、`InfiniCCL`、`infinilm_runtime`、`_infinilm` 编译与 `ldd` 零缺失校验。
-- ✅ **Level 1 迷你模型真值与 10.3 标准测试集**：
-  - 生成 `/data/gemma4_mini_truth/`（`e2b`、`e4b`、`31b`、`26b_a4b`）及纯 PyTorch 参考真值。
-  - 落地 10.3 要求的 6 个标准测试文件：`test/models/gemma4/{test_config,test_checkpoint,test_text_infer,test_image_infer,test_audio_infer,test_moe}.py`。
+- ✅ **C500 全栈编译工具链打通**：完成 `InfiniRT`（CPU+MetaX）、`InfiniOps`（MetaX native slot 0，`ops-config-c500.json`）、`InfiniCCL`、`infinilm_runtime`、`_infinilm` 编译与零缺失校验。
+- ✅ **Level 1 迷你模型真值与标准测试集**：生成 `/data/gemma4_mini_truth/`（`e2b`、`e4b`、`31b`、`26b_a4b`）及 `test/models/gemma4/{test_config,test_checkpoint,test_text_infer,test_image_infer,test_audio_infer,test_moe}.py`。
 
 ### M1：纯文本主干与配置驱动核心（MetaX C500 已验证对齐）
-- ✅ **统一配置驱动解析（`csrc/models/gemma4/gemma4_config.{hpp,cpp}`）**：覆盖 `layer_types`、异构 `head_dim`（256/512）、`num_global_key_value_heads`、`attention_k_eq_v`、`num_kv_shared_layers`、`use_double_wide_mlp`、PLE、MoE、Vision/Audio 开关。
-- ✅ **权重契约与严格加载（`csrc/models/gemma4/gemma4_checkpoint.{hpp,cpp}`）**：覆盖 `tie_word_embeddings` 无 `lm_head.weight`、KV 共享省 K/V、`k_eq_v` 省 `v_proj`、E2B 双倍宽 MLP 与 31B/26B-A4B 无音频隔离。
-- ✅ **MetaX 设备侧文本模块化拆分与多模态/MoE 骨架（`csrc/models/gemma4/`）**：
-  - 按赛题 6 节规范完成代码拆分与骨架占位：`gemma4_attention.{hpp,cpp}`、`gemma4_text.{hpp,cpp}`、`gemma4_vision.{hpp,cpp}`、`gemma4_audio.{hpp,cpp}`、`gemma4_moe.{hpp,cpp}`、`gemma4_for_conditional_generation.{hpp,cpp}`。
-  - 实现 Scaled Embedding、Hybrid Sliding/Full Attention（设备侧 `Fill`/`Triu`/`Tril`/`Add` 滑动窗口掩码）、`p-RoPE`、Unified `K=V`、KV 跨层共享、双倍宽 MLP、PLE 门控残差、`layer_scalar`、异构分层 `reset_cache`（修复 `k_eq_v` V Cache 独立分配）与共享 `lm_head`。
-  - **Prefill + 多步自回归 Decode KV Cache（`csrc/models/gemma4/gemma4_attention.cpp` & `gemma4_text.cpp`）**：实现 `read_past_len`、`past_len + s` RoPE 位置偏移、设备侧 `Copy` 写入 KV Cache、Decode Sliding Window 切片读取与 KV Sharing 复用，并在无卡环境完成远程编译安装与非 GPU 单测回归（10 pass, 4 MetaX tests skipped）。
-  - **E2B / E4B / 31B 迷你模型 MetaX C500 Prefill + 5 步自回归 Decode 对齐已验证 PASS**：`e4b` 与 `31b` 6/6 全步精确一致，`e2b` prefill+steps 1–4 精确一致且 step 5 1-ULP BF16 tie 命中 top-2；`INFINI_OPS_TRACE_CALLS=1` 审计：**2,602 次 MetaX slot 0 调用，0 次 CPU fallback**。
-- ✅ **端到端完整权重推理与全量压测（`E2B-it` & `E4B-it`）**：
-  - 新增 `examples/gemma4_generate.py`（基于 `tokenizers.Tokenizer.from_file("tokenizer.json")` 绕过容器 `transformers` 兼容性问题，支持单/多 shard safetensors 过滤加载、Chat Template、Greedy Prefill + Decode 自回归与 TTFT / tok/s 统计）。
-  - 扩展 `test/models/gemma4/export_mini_truth.py` 与 `test_text_infer.py`，新增 Prefill + 5 步自回归 `greedy_decode_tokens` 真值对齐用例。
-  - 完成 `gemma-4-E2B-it`（540 tensors）与 `gemma-4-E4B-it`（665 tensors）16 项纯文本功能/边界压测（含跨 512 滑动窗口 `T12` ~805 tok 与 `T13` ~2191 tok 召回，实质 16/16 正确，仅 `T05` 在 256 步截断）、~2048→128 稳定性基线（3 次运行逐字一致，端到端墙钟波动 E2B `0.65%` / E4B `0.24%`）及零 CPU fallback 审计（`0 / 81,059` 次算子调用）。
+- ✅ **统一配置驱动解析与权重契约（`gemma4_config.{hpp,cpp}` & `gemma4_checkpoint.{hpp,cpp}`）**：覆盖 `layer_types`、异构 `head_dim`（256/512）、`num_global_key_value_heads`、`attention_k_eq_v`、`num_kv_shared_layers`、`use_double_wide_mlp`、PLE、MoE、Vision/Audio 开关；补齐 `!tc.tie_word_embeddings` 时的 `lm_head.weight` 校验。
+- ✅ **MetaX 设备侧文本模块化前向（`gemma4_attention` / `gemma4_text` / `gemma4_for_conditional_generation`）**：
+  - Scaled Embedding、Hybrid Sliding/Full Attention（设备侧掩码）、`p-RoPE`、Unified `K=V`、KV 跨层共享、双倍宽 MLP、PLE 门控残差、`layer_scalar`、异构分层 `reset_cache` 与共享 `lm_head`。
+  - **原生 FP32 `final_logit_softcapping`**：已使用 MetaX slot-0 `Cast` + `Tanh` 完整恢复 `cap * tanh(logits_f32 / cap)`。
+  - **官方加载器权重映射（`python/infinilm/modeling_utils.py`）**：注册 `_remap_gemma4`，自动过滤官方 E2B/E4B 权重中 KV-shared 层未使用的 60 个 `k_proj`/`k_norm`/`v_proj` 键。
 
-### M2 前置：Python 多模态与音频透传链路
-- ✅ **音频输入加载与透传**：补齐 `python/infinilm/multimodal/multimodal.py`（含零依赖 WAV 字节解析），并在 `InfinilmModel::Input`、`RankWorker::Input`、`InferEngine` 与 `pybind11` 中补齐可选 `audio_features`/`audio_bound`/`audio_req_ids` 全链路透传（含去除无意义 `audio_bound` H2D 搬运）。
-- ✅ **`Gemma4Processor` 实现、注册与 Review 修复**：新增 `python/infinilm/processors/gemma4_processor.py` 并注册至 `processors/__init__.py` 与 `processor.py`；修复多元素 Tensor 判空崩溃（`_has_value`）、HF/fallback 张量格式规范化及 `_preprocess_images_fallback` 的 `convert("RGB")`，单图/多图/RGBA PNG 预处理、WAV Mel 提取与 31B/MetaX `audio_*` 拒绝单测全部 PASS。
+### M2：视觉、音频多模态与 OpenAI 服务端全链打通（MetaX C500 实测通过）
+- ✅ **`InfiniOps` 沐曦算子补齐与《算子接口对齐表》**：
+  - 在 `Mushi1212/InfiniOps@feat/metax-gemma4-ops`（`4192b49`）补齐 MetaX slot-0 的 `cast`、`cat`、`clamp`、`pad`、`softplus`、`tanh`（均通过 `clang-format` 与 `assert` 合规检查），同步落地 `比赛文档/推理赛道/计划书/gemma4_ops_alignment.md`。
+- ✅ **`gemma4_vision` C++ 编码器与图文拼接（`gemma4_vision.{hpp,cpp}` & `gemma4_for_conditional_generation.cpp`）**：
+  - 实现设备侧 patchify（`permute(1,3,2,4,0)`）、`2*(x-0.5)`、2D `position_embedding_table`、Axial 2D RoPE、QK-Norm + 无权重 V-Norm、`Gemma4ClippableLinear`、FP32 `Gemma4VisionPooler`、31B `standardize`、`use_bidirectional_attention="vision"` 块级掩码，以及设备侧软 Token `Copy` 拼接。
+  - 修复 PLE `per_layer_model_projection` 顺序为**多模态软 Token 拼接后投影**（对齐 HF `Gemma4Model.forward`），真实 `E2B-it` 数值对齐达到 `cos = 0.999972`、`max_abs_diff = 0.5000`、Top-5 完全一致；31B 迷你模型 FP32 精确对齐 `cos = 0.999986`。
+- ✅ **`gemma4_audio` C++ Conformer 编码器与音文拼接（`gemma4_audio.{hpp,cpp}`）**：
+  - 实现 2 层 3×3 stride-2 `Conv2d` + `LayerNorm(bias=None)` + `ReLU`、12 层 Conformer（Macaron 双 FFN + chunked local rel-pos FP32 Attention + `Tanh` softcap + 因果深度可分离 `Conv1d` `lconv1d`）、设备侧 `per_dim_scale` `Softplus`（零 D2H）与 `embed_audio`，以及 31B 无音频严格隔离。
+- ✅ **Python 多模态解码、特征提取与 Processor 兼容（`multimodal.py` & `gemma4_processor.py`）**：
+  - `multimodal.py` 接入 PyAV / `soundfile` / `torchaudio` 通用 WAV/MP3 解码，并统一预处理为 float32 `[-1, 1]`、单声道、16 kHz。
+  - `gemma4_processor.py` 严格对齐 `processor_config.json`：图像 `BICUBIC` 缩放与无 ImageNet 归一化；音频幅值谱 + 周期 Hann 窗 + semicausal padding + HTK Mel + `ln(mel + 0.001)`（与 HF `Gemma4AudioFeatureExtractor` 误差 **`max_abs_diff = 0.00e+00`**）。
+  - 补齐 `_Gemma4FallbackTokenizer`（`tokenizer.json` + 自动 `<bos>`）、对齐官方 `enable_thinking=False` Chat Template（`<|turn>model\n<|channel>thought\n<channel|>`）及 `build_model_inputs` 对 `StaticSchedulerOutput` 的透传。
+- ✅ **OpenAI 兼容服务端与官方评测包 `gemma4_eval_package.zip` 实测验收**：
+  - `python/infinilm/server/inference_server.py` 在 `_normalize_messages` 中向后兼容保留 `image_url` / `audio_url` 分片。
+  - 通过 `inference_server.py` 原样跑通官方评测脚本（`INFINI_OPS_TRACE_CALLS=1` 审计均为 **`cpu_fallback = 0`**）：
+    - `gemma-4-E2B-it`：`run_text_correctness.py` **20/20 PASS**，`run_image_inference.py` **3/3 OK**，`run_audio_inference.py` **2/2 OK**（WAV + MP3），`run_benchmark.py`（Text `44.00` / Image `48.40` / Audio `39.99 tok/s`）。
+    - `gemma-4-E4B-it`：`run_text_correctness.py` **20/20 PASS**，`run_image_inference.py` **3/3 OK**，`run_audio_inference.py` **2/2 OK**（WAV + MP3），`run_benchmark.py`（Text `32.64` / Image `27.49` / Audio `20.41 tok/s`）。
+  - 完成 `E4B-it` 服务端三模态耗时瀑布表与单步 `decode_engine_forward_ms` 15 阶段算子级拆解（留档于 `比赛文档/推理赛道/自行测评数据/`）。
 
 ### 10.0 赛制规范与质量门禁
-- ✅ **代码结构与公共框架红线**：独立 `csrc/models/gemma4/`，`model_factory.cpp` 零改动，不修改全局 attention / KV cache 语义。
-- ✅ **中文审计注释、格式化与全量回归**：已补充中文注释，通过 `python scripts/format.py --check`（`clang-format` + `ruff`）、重编 `_infinilm` 及 `test/models/gemma4/` **16/16 用例全部 PASS（0 skip）**。
+- ✅ **格式化与全量单测**：通过 `python scripts/format.py --check`，`pytest -q test/models/gemma4/` **20/20 PASS（0 skip）**。
 
 ---
 
 ## 二、未完成任务（❌）
 
-> **策略对齐（2026-12-02）**：聚焦保赛题最低入围基准，**明确跳过**性能优化、`26B-A4B MoE` 加分项及其他硬件平台加分项。
+### M1/M2 大卡节点补充验收
+- ❌ **`gemma-4-31B-it` 全量权重真机验证**：受当前 32 GB sGPU 显存配额限制，待显存足够节点 / C550 验证 60 层 Text + Vision（当前已完成 31B 迷你模型 Text + Vision FP32 精确对齐及 Audio 严格隔离）。
 
-### M1 增量收口（纯文本必选）
-- ❌ **≥ 20 条固定 Prompt HF Greedy 逐 Token 对齐**：补齐并留档与原生 HuggingFace Greedy 输出的严格对齐记录。
-- ❌ **`gemma-4-31B-it` 纯文本真机验证与 `lm_head.weight` 校验**：在显存足够节点 / C550 验证 60 层、1024 滑动窗口、全局 `K=V`、无 PLE、无 Audio，并核查 `gemma4_checkpoint.cpp` 在 `tie_word_embeddings == false` 时的 `lm_head.weight` 校验。
-- ❌ **FP32 `final_logit_softcapping`**：当前为避免 BF16 下 `2*cap*sigmoid(2x/cap)-cap` 的抵消误差已旁路（不影响 greedy argmax），待在 `InfiniOps` 补齐 FP32 `Tanh` 后恢复完整 softcapping。
-
-### M2：视觉与音频编码器 C++ 前向（最高优先级缺口）
-- ❌ **`InfiniOps` 沐曦缺失算子补齐与《算子接口对齐表》**：补齐 `cat`、`pad`、`cast`、`sum`、`take`、`upsample_bilinear2d`、`fused_qk_rms_norm` 等沐曦 slot 0 实现（严禁 CPU fallback）。
-- ❌ **`gemma4_vision` C++ 编码器与图文拼接**：实现 Patch Embedder（含 2D pos embed、`std_bias`/`std_scale`、clipped linears）、Vision Transformer（含 `use_bidirectional_attention="vision"`）及图文 embedding 占位符替换，完成 E2B/E4B/31B 单图对齐、多图不 crash 与变分辨率验收。
-- ❌ **`gemma4_audio` C++ Conformer 编码器与音文拼接**：核对 `_load_audio` 在 HF 与 fallback 路径间返回格式兼容，实现 Subsample Conv2D + 12 层 Conformer（Macaron 双 FFN + `lconv1d` + 相对位置注意力）及音文拼接，完成 E2B/E4B 变长音文对齐与 31B 隔离验收。
-
-### M3：测试套件与最终交付（跳过 MoE 与性能优化）
-- ❌ **补全测试套件与现有模型零回归**：补全并跑通 `test/models/gemma4/{test_config,test_checkpoint,test_text_infer,test_image_infer,test_audio_infer}.py` 及零 CPU fallback 断言，复跑 Qwen / Llama 确认零回归。
-- ❌ **沐曦 C550 复测与最终 PR 合入**：切换官方 C550 环境复测 E2B / E4B / 31B 全模态正确性与零 CPU fallback；全量运行 `python scripts/format.py`，rebase 至主办方最新 `main` 后合入 `2026-fall-Mushi1212-1`，补齐《算子接口对齐表》、署名 `HONOR_CODE.md` 与 `REFERENCE.md`。
+### M3：性能调优、回归确认与最终交付
+- ❌ **性能优化（基于 `自行测评数据/` 基线数据推进）**：FlashDecoding（支持 Sliding Window）、QKNorm/RoPE 融合、局部层 KV Ring Buffer 裁剪等（单步 `mlp_block` 24.1%、`ple_layer_block` 15.6%、`attn_q_proj_norm_rope` 9.1%、`attn_core_sliding` 8.5%）。
+- ❌ **现有模型零回归复跑**：复跑 Qwen / Llama 基线模型确认无回归。
+- ❌ **沐曦 C550 终验与最终 PR 合入**：rebase 至主办方最新 `main` 后合入 `2026-fall-Mushi1212-1`，补齐署名 `HONOR_CODE.md` 与 `REFERENCE.md`。
