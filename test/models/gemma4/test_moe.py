@@ -354,10 +354,21 @@ class TestGemma4MoE(unittest.TestCase):
             ),
         )
         got_t = raw["logits"]
-        got_np = (
-            got_t.to_numpy() if hasattr(got_t, "to_numpy") else core.to_numpy(got_t)
-        )
-        got_f = torch.from_numpy(got_np).float()
+        if str(got_t.dtype) == "bfloat16":
+            import ctypes
+
+            cpu_t = got_t.to(core.device("cpu"))
+            raw_bytes = ctypes.string_at(cpu_t.data_ptr(), cpu_t.numel() * 2)
+            got_f = (
+                torch.frombuffer(bytearray(raw_bytes), dtype=torch.bfloat16)
+                .reshape(tuple(cpu_t.shape))
+                .float()
+            )
+        else:
+            got_np = (
+                got_t.to_numpy() if hasattr(got_t, "to_numpy") else core.to_numpy(got_t)
+            )
+            got_f = torch.from_numpy(got_np).float()
         ref_f = truth["logits"].float()
         cos = F.cosine_similarity(got_f.reshape(1, -1), ref_f.reshape(1, -1)).item()
         self.assertGreater(cos, 0.999, f"26B-A4B MoE Prefill cos too low: {cos:.6f}")

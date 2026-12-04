@@ -2,6 +2,8 @@
 #include "../../execution/submit.hpp"
 #include "gemma4_attention.hpp"
 #include <base/embedding.h>
+#include <base/moe_align_block_size.h>
+#include <base/moe_fused_dense.h>
 #include <base/topk_softmax.h>
 #include <cmath>
 #include <stdexcept>
@@ -74,15 +76,14 @@ Gemma4RouterOutput Gemma4Router::forward(Runtime &runtime,
         expert_scores, std::optional<Tensor>{}, std::optional<Tensor>{},
         true /* renormalize */, topk_weights, topk_indices, token_expert_indices);
 
-    // 乘以 per_expert_scale[topk_indices]（纯设备侧 Cast + Embedding + Cast + Mul）
-    auto idx_flat_i64 = detail::run_cast(
-        runtime, topk_indices->view({num_tokens * top_k_}), DataType::kInt64);
+    // 乘以 per_expert_scale[topk_indices]（Embedding 原生支持 int32 索引，无需 Cast int32->int64）
+    auto idx_flat_i32 = topk_indices->view({num_tokens * top_k_});
     auto scale_table = per_expert_scale_.tensor()->view({num_experts_, 1});
     auto gathered = workspace.expert_scale_gathered->narrow({{0, 0, num_tokens * top_k_}})->contiguous(runtime);
     infinilm::execution::submit<infini::ops::Embedding>(
         runtime, RecordingPolicy::DeviceOnly,
         infini::ops::Embedding::DefaultConfig(dev_type),
-        idx_flat_i64, scale_table, gathered);
+        idx_flat_i32, scale_table, gathered);
 
     auto gathered_f32 = detail::run_cast(runtime, gathered->view({num_tokens, top_k_}), DataType::kFloat32);
     topk_weights = detail::run_mul(runtime, topk_weights, gathered_f32);
@@ -110,14 +111,42 @@ Gemma4Experts::Gemma4Experts(Runtime &runtime,
         "down_proj", Weight(runtime, {local_num_experts_, hidden_size_, moe_intermediate_size_}, dtype));
 }
 
-Tensor Gemma4Experts::forward(Runtime &,
-                              const Tensor &,
-                              const Tensor &,
-                              const Tensor &) const {
-    // 遵循赛题 4.6 红线：严禁将 topk_indices 拷回 CPU 做循环分发或静默 CPU fallback。
-    // 待 InfiniOps MetaX slot 0 补齐 MoeAlignBlockSize 及 MoeFusedDense 的 GeGLU（gelu_pytorch_tanh）支持后接入全设备侧派发。
-    throw std::runtime_error(
-        "Gemma4Experts::forward requires MetaX slot-0 MoeAlignBlockSize and GeGLU MoeFusedDense in InfiniOps (zero CPU fallback enforced)");
+Tensor Gemma4Experts::forward(Runtime &runtime,
+                              const Tensor &hidden_states,
+                              const Tensor &topk_indices,
+                              const Tensor &topk_weights) const {
+    const auto dev_type = runtime.device().type();
+    const size_t num_tokens = hidden_states->size(0);
+    const size_t top_k = topk_indices->size(1);
+    const size_t pairs = num_tokens * top_k;
+    constexpr size_t kBlockSize = 16;
+    const size_t max_padded = pairs < local_num_experts_
+                                ? pairs * kBlockSize
+                                : pairs + local_num_experts_ * (kBlockSize - 1);
+    const size_t max_blocks = (max_padded + kBlockSize - 1) / kBlockSize;
+
+    auto sorted_token_ids = Tensor::empty(runtime, {max_padded}, DataType::kInt32);
+    auto expert_ids = Tensor::empty(runtime, {max_blocks}, DataType::kInt32);
+    auto num_tokens_post_pad = Tensor::empty(runtime, {1}, DataType::kInt32);
+    auto output = Tensor::empty(runtime, hidden_states->shape(), hidden_states->dtype());
+
+    infinilm::execution::submit<infini::ops::MoeAlignBlockSize>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::MoeAlignBlockSize::DefaultConfig(dev_type),
+        topk_indices, std::optional<Tensor>{},
+        static_cast<int64_t>(local_num_experts_),
+        static_cast<int64_t>(kBlockSize),
+        sorted_token_ids, expert_ids, num_tokens_post_pad);
+
+    infinilm::execution::submit<infini::ops::MoeFusedDense>(
+        runtime, RecordingPolicy::DeviceOnly,
+        infini::ops::MoeFusedDense::DefaultConfig(dev_type),
+        output, hidden_states, gate_up_proj_.tensor(), down_proj_.tensor(),
+        topk_weights, topk_indices, sorted_token_ids, expert_ids,
+        num_tokens_post_pad, kBlockSize,
+        std::optional<Tensor>{}, std::optional<Tensor>{},
+        std::string("gelu_pytorch_tanh"));
+    return output;
 }
 
 Gemma4MoE::Gemma4MoE(std::shared_ptr<Gemma4Router> router,

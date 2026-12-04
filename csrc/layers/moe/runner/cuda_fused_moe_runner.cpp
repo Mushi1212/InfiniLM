@@ -243,7 +243,8 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
         runner_input.routing_metadata.num_tokens_post_padded,
         align_block_size_,
         bias1,
-        bias2);
+        bias2,
+        std::string("silu"));
     INFINILM_TRACE_OP(MoeFusedDense, workspace.fused_moe_output);
     return CudaFusedMoeRunnerOutput{
         workspace.fused_moe_output,

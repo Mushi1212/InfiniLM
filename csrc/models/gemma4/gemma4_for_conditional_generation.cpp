@@ -285,6 +285,13 @@ InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
         throw std::invalid_argument("Gemma4: audio_features provided for model without audio_config");
     }
     auto hidden = model_->forward(input, forward_context);
+    // 大词表（262144）单序列常规 prefill（!sample_all_positions）仅对末位 token 投影 lm_head 与 FP32 softcapping，
+    // 避免为丢弃 token 分配数 GB FP32 logits 缓冲（rank_worker 原生支持 logits_are_last_token_only）
+    if (!input.sample_all_positions && hidden->ndim() == 3
+        && hidden->size(0) == 1 && hidden->size(1) > 1
+        && cfg_.text.vocab_size >= 65536) {
+        hidden = hidden->narrow({{1, hidden->size(1) - 1, 1}});
+    }
     // tie_word_embeddings=True：复用 embed_tokens 权重做 lm_head 投影（无独立 lm_head.weight）
     auto embed_w_t = model_->embed_tokens_weight()->permute({1, 0});
     auto logits = detail::run_gemm(runtime, hidden, embed_w_t, 1.0f);
@@ -326,8 +333,12 @@ void Gemma4ForConditionalGeneration::reset_cache(
     for (size_t i = 0; i < first_shared; ++i) {
         const size_t kv_h = cfg_.text.layer_kv_heads(i);
         const size_t hd = cfg_.text.layer_head_dim(i);
-        auto k_cache = Tensor::empty(runtime, {max_batch, kv_h, max_len, hd}, dtype);
-        auto v_cache = Tensor::empty(runtime, {max_batch, kv_h, max_len, hd}, dtype);
+        // 滑动注意力层仅分配 min(max_len, sliding_window) 的 Ring Buffer 槽位（31B 50 层滑动层直接省 1.2~2.34 GiB）
+        const size_t layer_cap = cfg_.text.is_sliding(i)
+                                   ? std::min(max_len, cfg_.text.sliding_window)
+                                   : max_len;
+        auto k_cache = Tensor::empty(runtime, {max_batch, kv_h, layer_cap, hd}, dtype);
+        auto v_cache = Tensor::empty(runtime, {max_batch, kv_h, layer_cap, hd}, dtype);
         forward_context.kv_cache_vec.push_back(std::move(k_cache));
         forward_context.kv_cache_vec.push_back(std::move(v_cache));
     }

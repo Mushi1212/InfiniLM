@@ -445,95 +445,178 @@ Tensor Gemma4Attention::forward(
             auto &k_cache = forward_context.kv_cache_vec[cache_idx];
             auto &v_cache = forward_context.kv_cache_vec[cache_idx + 1];
             const size_t full_len = past_len + seq_len;
-            if (bsz > k_cache->size(0) || full_len > k_cache->size(2)) {
-                throw std::out_of_range("Gemma4Attention: sequence length or batch exceeds static KV cache capacity");
+            const size_t cache_cap = k_cache->size(2);
+            if (bsz > k_cache->size(0)) {
+                throw std::out_of_range("Gemma4Attention: batch exceeds static KV cache capacity");
             }
 
-            auto k_slot = k_cache->narrow({{0, 0, bsz}, {2, past_len, seq_len}});
-            auto v_slot = v_cache->narrow({{0, 0, bsz}, {2, past_len, seq_len}});
-            infinilm::execution::submit<infini::ops::Copy>(
-                runtime, infini::ops::Copy::DefaultConfig(dev_type), k_bhsd, false, k_slot);
-            infinilm::execution::submit<infini::ops::Copy>(
-                runtime, infini::ops::Copy::DefaultConfig(dev_type), v_bhsd, false, v_slot);
+            if (is_sliding_) {
+                // 滑动层 Ring Buffer（容量 W = min(max_len, sliding_window_)）
+                const size_t W = cache_cap;
+                auto write_ring = [&](const Tensor &src, Tensor &cache) {
+                    const size_t keep = std::min(seq_len, W);
+                    const size_t src_off = seq_len - keep;
+                    const size_t dst_off = (past_len + src_off) % W;
+                    const size_t first_len = std::min(keep, W - dst_off);
+                    auto s1 = src->narrow({{2, src_off, first_len}});
+                    auto d1 = cache->narrow({{0, 0, bsz}, {2, dst_off, first_len}});
+                    infinilm::execution::submit<infini::ops::Copy>(
+                        runtime, infini::ops::Copy::DefaultConfig(dev_type), s1, false, d1);
+                    if (keep > first_len) {
+                        const size_t second_len = keep - first_len;
+                        auto s2 = src->narrow({{2, src_off + first_len, second_len}});
+                        auto d2 = cache->narrow({{0, 0, bsz}, {2, 0, second_len}});
+                        infinilm::execution::submit<infini::ops::Copy>(
+                            runtime, infini::ops::Copy::DefaultConfig(dev_type), s2, false, d2);
+                    }
+                };
 
-            size_t start_pos = 0;
-            size_t win_len = full_len;
-            if (seq_len == 1 && is_sliding_ && full_len > sliding_window_) {
-                start_pos = full_len - sliding_window_;
-                win_len = sliding_window_;
+                if (past_len == 0) {
+                    // 标准 Prefill：写入末尾 min(seq_len, W) 至 Ring Buffer，注意力直接复用连续的 k_bhsd/v_bhsd
+                    write_ring(k_bhsd, k_cache);
+                    write_ring(v_bhsd, v_cache);
+                } else if (seq_len == 1) {
+                    // 单步 Decode：写入 slot = past_len % W；注意力对 K/V 排列不变，直接读 [0, min(full_len, W))
+                    write_ring(k_bhsd, k_cache);
+                    write_ring(v_bhsd, v_cache);
+                    const size_t eff_len = std::min(full_len, W);
+                    k_bhsd = k_cache->narrow({{0, 0, bsz}, {2, 0, eff_len}})->contiguous(runtime);
+                    v_bhsd = v_cache->narrow({{0, 0, bsz}, {2, 0, eff_len}})->contiguous(runtime);
+                } else {
+                    // 带历史前缀的多 token 增量 Prefill：先按时序拼接历史窗口，再写入新 token
+                    const size_t past_keep = std::min(past_len, W);
+                    const size_t read_off = (past_len - past_keep) % W;
+                    auto assemble_ring = [&](const Tensor &cache, const Tensor &cur) {
+                        auto out = Tensor::empty(runtime, {bsz, kv_heads_, past_keep + seq_len, head_dim_}, cur->dtype());
+                        const size_t p1 = std::min(past_keep, W - read_off);
+                        auto dst1 = out->narrow({{2, 0, p1}});
+                        infinilm::execution::submit<infini::ops::Copy>(
+                            runtime, infini::ops::Copy::DefaultConfig(dev_type),
+                            cache->narrow({{0, 0, bsz}, {2, read_off, p1}}), false, dst1);
+                        if (past_keep > p1) {
+                            const size_t p2 = past_keep - p1;
+                            auto dst2 = out->narrow({{2, p1, p2}});
+                            infinilm::execution::submit<infini::ops::Copy>(
+                                runtime, infini::ops::Copy::DefaultConfig(dev_type),
+                                cache->narrow({{0, 0, bsz}, {2, 0, p2}}), false, dst2);
+                        }
+                        auto dst_cur = out->narrow({{2, past_keep, seq_len}});
+                        infinilm::execution::submit<infini::ops::Copy>(
+                            runtime, infini::ops::Copy::DefaultConfig(dev_type), cur, false, dst_cur);
+                        return out;
+                    };
+                    auto k_new = k_bhsd;
+                    auto v_new = v_bhsd;
+                    k_bhsd = assemble_ring(k_cache, k_new);
+                    v_bhsd = assemble_ring(v_cache, v_new);
+                    write_ring(k_new, k_cache);
+                    write_ring(v_new, v_cache);
+                }
+            } else {
+                // Full 全局注意力层：线性写入 Static KV Cache
+                if (full_len > cache_cap) {
+                    throw std::out_of_range("Gemma4Attention: sequence length exceeds static KV cache capacity");
+                }
+                auto k_slot = k_cache->narrow({{0, 0, bsz}, {2, past_len, seq_len}});
+                auto v_slot = v_cache->narrow({{0, 0, bsz}, {2, past_len, seq_len}});
+                infinilm::execution::submit<infini::ops::Copy>(
+                    runtime, infini::ops::Copy::DefaultConfig(dev_type), k_bhsd, false, k_slot);
+                infinilm::execution::submit<infini::ops::Copy>(
+                    runtime, infini::ops::Copy::DefaultConfig(dev_type), v_bhsd, false, v_slot);
+                if (past_len > 0) {
+                    k_bhsd = k_cache->narrow({{0, 0, bsz}, {2, 0, full_len}})->contiguous(runtime);
+                    v_bhsd = v_cache->narrow({{0, 0, bsz}, {2, 0, full_len}})->contiguous(runtime);
+                }
             }
-            k_bhsd = k_cache->narrow({{0, 0, bsz}, {2, start_pos, win_len}})->contiguous(runtime);
-            v_bhsd = v_cache->narrow({{0, 0, bsz}, {2, start_pos, win_len}})->contiguous(runtime);
         }
         shared_kv_states[layer_type_] = {k_bhsd, v_bhsd};
     }
 
     const size_t total_len = k_bhsd->size(2);
-    auto Q = q_bhsd->view({bsz * kv_heads_, ng * seq_len, head_dim_});
     auto K_t = k_bhsd->view({bsz * kv_heads_, total_len, head_dim_})->permute({0, 2, 1});
     auto V = v_bhsd->view({bsz * kv_heads_, total_len, head_dim_});
 
-    auto scores = detail::run_gemm(runtime, Q, K_t, 1.0f);
-    auto scores_3d = scores->view({bsz * num_heads_, seq_len, total_len});
+    // 3. 注意力计算与掩码（长序列 seq_len > 512 自动按 Q_CHUNK=512 分块，将 scores 峰值显存从 256MiB 降至 64MiB）
+    auto run_attn_chunk = [&](const Tensor &q_chunk_bhsd, size_t q_start, size_t q_len) {
+        auto Q = q_chunk_bhsd->view({bsz * kv_heads_, ng * q_len, head_dim_});
+        auto scores = detail::run_gemm(runtime, Q, K_t, 1.0f);
+        auto scores_3d = scores->view({bsz * num_heads_, q_len, total_len});
 
-    // 3. 掩码：Full 层纯因果；Sliding 层按 use_bidirectional_attention="vision" 叠加图块双向掩码与滑动窗口掩码
-    if (seq_len > 1) {
-        const auto rows = static_cast<int64_t>(seq_len);
-        const auto cols = static_cast<int64_t>(total_len);
-        const bool apply_bidir = is_sliding_ && use_bidir_vision_ && vision_ranges != nullptr && !vision_ranges->empty();
+        if (seq_len > 1) {
+            const size_t past_off = total_len - seq_len;
+            const int64_t causal_diag = static_cast<int64_t>(past_off + q_start);
+            const bool apply_bidir = is_sliding_ && use_bidir_vision_ && vision_ranges != nullptr && !vision_ranges->empty();
 
-        auto mask = detail::make_filled_tensor(runtime, {seq_len, total_len}, scores_3d->dtype(),
-                                               -std::numeric_limits<double>::infinity());
-        infinilm::execution::submit<infini::ops::Triu>(
-            runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
-            mask, cols - rows + 1, mask);
+            auto mask = detail::make_filled_tensor(runtime, {q_len, total_len}, scores_3d->dtype(),
+                                                   -std::numeric_limits<double>::infinity());
+            infinilm::execution::submit<infini::ops::Triu>(
+                runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
+                mask, causal_diag + 1, mask);
 
-        if (apply_bidir) {
-            // 对齐 HF create_masks_for_vision_model: OR(causal, blockwise) 仅作用于 sliding_attention 层
-            for (const auto &rng : *vision_ranges) {
-                const size_t st = rng.first;
-                const size_t en = std::min(rng.second, seq_len);
-                if (en > st && past_len + en <= total_len) {
-                    auto blk = mask->narrow({{0, st, en - st}, {1, past_len + st, en - st}});
-                    infinilm::execution::submit<infini::ops::Fill>(
-                        runtime, RecordingPolicy::DeviceOnly, infini::ops::Fill::DefaultConfig(dev_type),
-                        blk, 0.0, blk);
+            if (apply_bidir) {
+                for (const auto &rng : *vision_ranges) {
+                    const size_t st = rng.first;
+                    const size_t en = std::min(rng.second, seq_len);
+                    const size_t r_st = std::max(st, q_start);
+                    const size_t r_en = std::min(en, q_start + q_len);
+                    if (r_en > r_st && en > st && past_off + en <= total_len) {
+                        auto blk = mask->narrow({{0, r_st - q_start, r_en - r_st}, {1, past_off + st, en - st}});
+                        infinilm::execution::submit<infini::ops::Fill>(
+                            runtime, RecordingPolicy::DeviceOnly, infini::ops::Fill::DefaultConfig(dev_type),
+                            blk, 0.0, blk);
+                    }
                 }
-            }
-        } else {
-            infinilm::execution::submit<infini::ops::Tril>(
-                runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
-                scores_3d, cols - rows, scores_3d);
-        }
-        infinilm::execution::submit<infini::ops::Add>(
-            runtime, RecordingPolicy::DeviceOnly, infini::ops::Add::DefaultConfig(dev_type),
-            scores_3d, mask, scores_3d);
-
-        if (is_sliding_ && total_len > sliding_window_) {
-            const int64_t sw_diag = cols - rows - static_cast<int64_t>(sliding_window_);
-            auto sw_mask = detail::make_filled_tensor(runtime, {seq_len, total_len}, scores_3d->dtype(),
-                                                      -std::numeric_limits<double>::infinity());
-            infinilm::execution::submit<infini::ops::Tril>(
-                runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
-                sw_mask, sw_diag, sw_mask);
-            if (!apply_bidir) {
-                infinilm::execution::submit<infini::ops::Triu>(
-                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
-                    scores_3d, sw_diag + 1, scores_3d);
+            } else {
+                infinilm::execution::submit<infini::ops::Tril>(
+                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
+                    scores_3d, causal_diag, scores_3d);
             }
             infinilm::execution::submit<infini::ops::Add>(
                 runtime, RecordingPolicy::DeviceOnly, infini::ops::Add::DefaultConfig(dev_type),
-                scores_3d, sw_mask, scores_3d);
+                scores_3d, mask, scores_3d);
+
+            if (is_sliding_ && total_len > sliding_window_) {
+                const int64_t sw_diag = causal_diag - static_cast<int64_t>(sliding_window_);
+                auto sw_mask = detail::make_filled_tensor(runtime, {q_len, total_len}, scores_3d->dtype(),
+                                                          -std::numeric_limits<double>::infinity());
+                infinilm::execution::submit<infini::ops::Tril>(
+                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
+                    sw_mask, sw_diag, sw_mask);
+                if (!apply_bidir) {
+                    infinilm::execution::submit<infini::ops::Triu>(
+                        runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
+                        scores_3d, sw_diag + 1, scores_3d);
+                }
+                infinilm::execution::submit<infini::ops::Add>(
+                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Add::DefaultConfig(dev_type),
+                    scores_3d, sw_mask, scores_3d);
+            }
+        }
+
+        infinilm::execution::submit<infini::ops::Softmax>(
+            runtime, RecordingPolicy::DeviceOnly, infini::ops::Softmax::DefaultConfig(dev_type),
+            scores_3d, int64_t{-1}, std::optional<infini::ops::DataType>{}, scores_3d);
+
+        return detail::run_gemm(runtime, scores, V, 1.0f)->view({bsz, num_heads_, q_len, head_dim_});
+    };
+
+    Tensor attn_bhsd;
+    constexpr size_t kQueryChunk = 512;
+    if (seq_len <= kQueryChunk) {
+        attn_bhsd = run_attn_chunk(q_bhsd, 0, seq_len);
+    } else {
+        attn_bhsd = Tensor::empty(runtime, {bsz, num_heads_, seq_len, head_dim_}, q_bhsd->dtype());
+        for (size_t q_start = 0; q_start < seq_len; q_start += kQueryChunk) {
+            const size_t q_len = std::min(kQueryChunk, seq_len - q_start);
+            auto q_chunk = q_bhsd->narrow({{2, q_start, q_len}})->contiguous(runtime);
+            auto out_chunk = run_attn_chunk(q_chunk, q_start, q_len);
+            auto dst_chunk = attn_bhsd->narrow({{2, q_start, q_len}});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infini::ops::Copy::DefaultConfig(dev_type), out_chunk, false, dst_chunk);
         }
     }
 
-    infinilm::execution::submit<infini::ops::Softmax>(
-        runtime, RecordingPolicy::DeviceOnly, infini::ops::Softmax::DefaultConfig(dev_type),
-        scores_3d, int64_t{-1}, std::optional<infini::ops::DataType>{}, scores_3d);
-
-    auto attn_out = detail::run_gemm(runtime, scores, V, 1.0f)
-                        ->view({bsz, num_heads_, seq_len, head_dim_})
-                        ->permute({0, 2, 1, 3})
+    auto attn_out = attn_bhsd->permute({0, 2, 1, 3})
                         ->contiguous(runtime)
                         ->view({bsz, seq_len, num_heads_ * head_dim_});
     return o_proj_->forward(runtime, attn_out);

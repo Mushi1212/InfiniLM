@@ -1,8 +1,10 @@
 #include "gemma4_text.hpp"
+#include "../../execution/submit.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <operator.h>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -117,10 +119,19 @@ Tensor Gemma4TextDecoderLayer::forward(
     // 2. MLP / MoE 块（对齐 HF Gemma4TextDecoderLayer：Dense 与 MoE 严格隔离，Shared Expert 不送入路由）
     residual = h;
     auto x_ff = pre_feedforward_layernorm_->forward(runtime, h);
-    auto gate = detail::run_gelu_tanh(runtime, gate_proj_->forward(runtime, x_ff));
-    auto up = up_proj_->forward(runtime, x_ff);
-    auto mlp_mid = detail::run_mul(runtime, gate, up);
-    auto mlp_out = down_proj_->forward(runtime, mlp_mid);
+    auto gate = gate_proj_->forward(runtime, x_ff);
+    infinilm::execution::submit<infini::ops::Gelu>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Gelu::DefaultConfig(runtime.device().type()),
+        gate, std::string("tanh"), gate);
+    {
+        auto up = up_proj_->forward(runtime, x_ff);
+        infinilm::execution::submit<infini::ops::Mul>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Mul::DefaultConfig(runtime.device().type()),
+            gate, up, gate);
+    }
+    auto mlp_out = down_proj_->forward(runtime, gate);
 
     if (enable_moe_ && moe_) {
         // Shared Expert 分支：post_feedforward_layernorm_1(mlp(pre_feedforward_layernorm(residual)))
@@ -132,7 +143,6 @@ Tensor Gemma4TextDecoderLayer::forward(
         // 双分支相加后统一过 post_feedforward_layernorm 与残差相加
         mlp_out = detail::run_add(runtime, h_shared, h_moe);
     }
-
     mlp_out = post_feedforward_layernorm_->forward(runtime, mlp_out);
     h = detail::run_add(runtime, residual, mlp_out);
 
