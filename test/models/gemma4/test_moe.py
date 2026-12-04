@@ -9,7 +9,6 @@ import sys
 import unittest
 from pathlib import Path
 
-import pytest
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -303,7 +302,6 @@ class TestGemma4MoE(unittest.TestCase):
             (moe_layer_out.float() - dense_layer_out.float()).abs().max().item(), 1e-3
         )
 
-    @pytest.mark.metax
     def test_metax_moe_forward_alignment(self) -> None:
         """MetaX 有卡对齐预留测试：Prefill + Decode logits cos > 0.999 与零 CPU fallback 审计。"""
         import infinilm._core as core
@@ -373,7 +371,6 @@ class TestGemma4MoE(unittest.TestCase):
         cos = F.cosine_similarity(got_f.reshape(1, -1), ref_f.reshape(1, -1)).item()
         self.assertGreater(cos, 0.999, f"26B-A4B MoE Prefill cos too low: {cos:.6f}")
 
-    @pytest.mark.metax
     def test_metax_moe_zero_cpu_fallback(self) -> None:
         """MetaX 有卡零 CPU fallback 审计预留测试（INFINI_OPS_TRACE_CALLS=1）。"""
         import infinilm._core as core

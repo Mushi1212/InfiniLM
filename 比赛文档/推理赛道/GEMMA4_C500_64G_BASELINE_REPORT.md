@@ -50,18 +50,27 @@
 
 ---
 
-## 4. 31B 与 26B-A4B 功能正确性及零 CPU Fallback 审计记录（`INFINI_OPS_TRACE_CALLS=1`）
+## 4. 全系列 4 模型功能正确性及零 CPU Fallback 审计记录（`b6f5033`，`--max-cache-len 4096`，`INFINI_OPS_TRACE_CALLS=1`）
 
-| 模型 | 严格权重加载 (`strict=True`) | Text 20 题 | Image 3 图 | Audio 负向拒绝 | MetaX 算子调用总数 | `cpu_fallback` |
+| 模型 | 严格权重加载 (`strict=True`) | Text 20 题 | Image 3 图 | Audio 2 音频 / 负向拒绝 | MetaX 算子调用总数 | `cpu_fallback` |
 | --- | --- | --- | --- | --- | --- | --- |
+| **`gemma-4-E2B-it`** | **PASS**（0 missing / 0 unexpected） | **20 / 20 PASS** | **3 / 3 PASS**（`2.01s–2.38s`） | **2 / 2 PASS**（WAV+MP3，`2.12s–2.40s`） | `1,933,814`（25 种算子，100% `metax`） | **`0`** |
+| **`gemma-4-E4B-it`** | **PASS**（0 missing / 0 unexpected） | **20 / 20 PASS** | **3 / 3 PASS**（`3.03s–3.19s`） | **2 / 2 PASS**（WAV+MP3，`2.86s–3.32s`） | `2,650,787`（25 种算子，100% `metax`） | **`0`** |
 | **`gemma-4-31B-it`** | **1188 / 1188**（0 missing / 0 unexpected，总耗时 `17.02s`） | **20 / 20 PASS** | **3 / 3 PASS**（皮卡丘 / 城市高速 / 翼龙化石） | **PASS**（`HTTP 500`，服务存活 200） | `839,029`（16 种算子，100% `metax`） | **`0`** |
 | **`gemma-4-26B-A4B-it`** | **1013 / 1013**（0 missing / 0 unexpected） | **20 / 20 PASS** | **3 / 3 PASS**（皮卡丘 / 城市高速 / 化石骨架） | **PASS**（`HTTP 500`，服务存活 200） | `605,489`（19 种算子，100% `metax`，含 `TopkSoftmax`/`MoeAlignBlockSize`/`MoeFusedDense` 各 13,020 次） | **`0`** |
 
-*(注：`gemma-4-E2B-it` 与 `gemma-4-E4B-it` 的 Text 20/20、Image 3/3、Audio 2/2 与 `cpu_fallback=0` 验收记录已归档于同目录 `GEMMA4_PROGRESS_CHECKLIST.md`。)*
+---
+
+## 5. `pytest test/models/gemma4/` 全量单测与既有模型（Qwen3-0.6B）回归验证
+
+- **`pytest -v test/models/gemma4/`**：**`22 passed, 1 skipped, 0 failed, 0 warnings in 43.45s`**（涵盖 Text/Image/Audio/MoE 全部 MetaX 数值对齐与零 CPU Fallback 审计，1 项 skipped 为离线静态元数据目录 `/tmp/gemma4_26b_meta` 缺省跳过）。
+- **既有模型回归（`Qwen3-0.6B`）**：
+  - 命令：`python examples/test_infer.py --device=metax --model=/mnt/moark-models/Qwen3-0.6B --backend=cpp --prompt=Hello --attn=default --max-new-tokens=16`
+  - 结果：**PASS**，权重加载 `316.06 ms`，生成 `<think>\nOkay, the user just said "Hello". I need to respond appropriately`，总耗时 **`638.67 ms`**（优于参考基准 `1007.7 ms`），退出后显存完全释放回 `826 MiB`，证明本轮改动对既有模型零回归。
 
 ---
 
-## 5. 新增 / 扩展 MetaX 原生 MoE 算子接口对齐表（`InfiniOps@93d5e7d`）
+## 6. 新增 / 扩展 MetaX 原生 MoE 算子接口对齐表（`InfiniOps@93d5e7d`）
 
 | InfiniOps 算子 | 对齐 vLLM 参考接口 | 输入 / 输出签名 | 语义说明 |
 | --- | --- | --- | --- |

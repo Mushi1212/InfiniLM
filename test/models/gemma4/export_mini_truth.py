@@ -152,7 +152,11 @@ def build_mini_weights(cfg: dict, seed: int = 42) -> dict[str, torch.Tensor]:
         if tc.get("enable_moe_block", False):
             ne = tc["num_experts"]
             moe_mid = tc["moe_intermediate_size"]
-            weights[f"{p}.router.proj.weight"] = rand((ne, h))
+            # 放大迷你路由权重方差，避免随机小权重下相邻专家 logit 落入 BF16 1-ULP 引发 top-k 并列抖动
+            r_w = rand((ne, h)).float()
+            # 赋予各专家确定性幅值梯度，确保迷你模型 8 token x 4 层在 BF16 下均无 top-k 边界并列抖动
+            r_scale = torch.linspace(0.5, 4.0, ne).unsqueeze(1)
+            weights[f"{p}.router.proj.weight"] = (r_w * r_scale).to(dtype)
             weights[f"{p}.router.scale"] = ones((h,))
             weights[f"{p}.router.per_expert_scale"] = ones((ne,))
             weights[f"{p}.experts.gate_up_proj"] = rand((ne, 2 * moe_mid, h))
