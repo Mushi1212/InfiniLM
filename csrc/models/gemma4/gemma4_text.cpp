@@ -1,8 +1,10 @@
 #include "gemma4_text.hpp"
+#include "../../execution/submit.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <operator.h>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -117,10 +119,19 @@ Tensor Gemma4TextDecoderLayer::forward(
     // 2. MLP 块（gelu_pytorch_tanh + 门控乘法；E2B KV 共享层自动走双倍宽度）
     residual = h;
     auto x_ff = pre_feedforward_layernorm_->forward(runtime, h);
-    auto gate = detail::run_gelu_tanh(runtime, gate_proj_->forward(runtime, x_ff));
-    auto up = up_proj_->forward(runtime, x_ff);
-    auto mlp_mid = detail::run_mul(runtime, gate, up);
-    auto mlp_out = down_proj_->forward(runtime, mlp_mid);
+    auto gate = gate_proj_->forward(runtime, x_ff);
+    infinilm::execution::submit<infini::ops::Gelu>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Gelu::DefaultConfig(runtime.device().type()),
+        gate, std::string("tanh"), gate);
+    {
+        auto up = up_proj_->forward(runtime, x_ff);
+        infinilm::execution::submit<infini::ops::Mul>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Mul::DefaultConfig(runtime.device().type()),
+            gate, up, gate);
+    }
+    auto mlp_out = down_proj_->forward(runtime, gate);
     mlp_out = post_feedforward_layernorm_->forward(runtime, mlp_out);
     h = detail::run_add(runtime, residual, mlp_out);
     (void)enable_moe_;

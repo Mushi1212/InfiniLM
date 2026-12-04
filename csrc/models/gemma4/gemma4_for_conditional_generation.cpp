@@ -333,8 +333,12 @@ void Gemma4ForConditionalGeneration::reset_cache(
     for (size_t i = 0; i < first_shared; ++i) {
         const size_t kv_h = cfg_.text.layer_kv_heads(i);
         const size_t hd = cfg_.text.layer_head_dim(i);
-        auto k_cache = Tensor::empty(runtime, {max_batch, kv_h, max_len, hd}, dtype);
-        auto v_cache = Tensor::empty(runtime, {max_batch, kv_h, max_len, hd}, dtype);
+        // 滑动注意力层仅分配 min(max_len, sliding_window) 的 Ring Buffer 槽位（31B 50 层滑动层直接省 1.2~2.34 GiB）
+        const size_t layer_cap = cfg_.text.is_sliding(i)
+                                   ? std::min(max_len, cfg_.text.sliding_window)
+                                   : max_len;
+        auto k_cache = Tensor::empty(runtime, {max_batch, kv_h, layer_cap, hd}, dtype);
+        auto v_cache = Tensor::empty(runtime, {max_batch, kv_h, layer_cap, hd}, dtype);
         forward_context.kv_cache_vec.push_back(std::move(k_cache));
         forward_context.kv_cache_vec.push_back(std::move(v_cache));
     }
