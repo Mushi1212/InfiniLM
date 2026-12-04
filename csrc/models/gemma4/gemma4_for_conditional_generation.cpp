@@ -285,6 +285,13 @@ InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
         throw std::invalid_argument("Gemma4: audio_features provided for model without audio_config");
     }
     auto hidden = model_->forward(input, forward_context);
+    // 大词表（262144）单序列常规 prefill（!sample_all_positions）仅对末位 token 投影 lm_head 与 FP32 softcapping，
+    // 避免为丢弃 token 分配数 GB FP32 logits 缓冲（rank_worker 原生支持 logits_are_last_token_only）
+    if (!input.sample_all_positions && hidden->ndim() == 3
+        && hidden->size(0) == 1 && hidden->size(1) > 1
+        && cfg_.text.vocab_size >= 65536) {
+        hidden = hidden->narrow({{1, hidden->size(1) - 1, 1}});
+    }
     // tie_word_embeddings=True：复用 embed_tokens 权重做 lm_head 投影（无独立 lm_head.weight）
     auto embed_w_t = model_->embed_tokens_weight()->permute({1, 0});
     auto logits = detail::run_gemm(runtime, hidden, embed_w_t, 1.0f);
