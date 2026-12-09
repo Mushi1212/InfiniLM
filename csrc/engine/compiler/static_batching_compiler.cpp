@@ -156,6 +156,9 @@ void StaticBatchingCompiler::compile() {
 
 StaticBatchingCompiler::Compiled StaticBatchingCompiler::get_compiled(
     const InfinilmModel::Input &input) {
+    if (input.pixel_values.has_value() && !input.pixel_values->empty()) {
+        return std::make_tuple(nullptr, nullptr);
+    }
     if (model_->get_cache_config() != nullptr && dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
         if (!input.input_ids || input.input_ids.value()->ndim() != 2) {
             throw std::invalid_argument("static decode graph requires input_ids[batch,1]");

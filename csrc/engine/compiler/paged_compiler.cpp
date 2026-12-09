@@ -363,6 +363,9 @@ void PagedCompiler::compile() {
 }
 
 PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &input) {
+    if (input.pixel_values.has_value() && !input.pixel_values->empty()) {
+        return {nullptr, nullptr};
+    }
     const auto *paged_config = dynamic_cast<const cache::PagedKVCacheConfig *>(
         model_->get_cache_config());
     if (paged_config == nullptr

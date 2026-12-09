@@ -33,6 +33,14 @@ public:
                      backends::AttentionBackend attention_backend,
                      const engine::distributed::RankInfo &rank) override;
 
+    const cache::CacheConfig *get_cache_config() const override {
+        return llm_ ? llm_->get_cache_config() : nullptr;
+    }
+
+    bool supports_kv_only_prepare() const override {
+        return llm_ != nullptr && llm_->supports_kv_only_prepare();
+    }
+
 private:
     void replace_embeddings(infinilm::runtime::Tensor inputs_embeds,
                             const infinilm::runtime::Tensor &vision_hidden,
