@@ -8,8 +8,6 @@ import io
 import json
 import math
 import os
-import re
-import subprocess
 import sys
 import unittest
 import wave
@@ -17,11 +15,11 @@ import wave
 import numpy as np
 import torch
 import torch.nn.functional as F
+from gemma4_test_utils import audit_inference, make_processor, resolve_device
 from infinilm.multimodal.multimodal import (
     has_multimodal_inputs,
     resolve_multimodal_inputs,
 )
-from infinilm.processors.processor import get_processor_class
 
 
 def _make_wav_data_url(num_samples: int = 1600, sample_rate: int = 16000) -> str:
@@ -419,8 +417,7 @@ class TestGemma4AudioInfer(unittest.TestCase):
         resolved = resolve_multimodal_inputs(msgs)
         self.assertEqual(len(resolved["audios"]), 1)
 
-        proc_cls = get_processor_class("gemma4")
-        proc = proc_cls("/data/gemma4_mini_truth/e2b")
+        proc = make_processor()
         self.assertTrue(proc.has_audio)
         mels = proc._preprocess_audios_fallback(resolved["audios"])
         self.assertEqual(len(mels), 1)
@@ -431,9 +428,27 @@ class TestGemma4AudioInfer(unittest.TestCase):
         mels_1d = proc._preprocess_audios_fallback([np.zeros(1600, dtype=np.float32)])
         self.assertEqual(mels_1d[0].shape, mels[0].shape)
 
+    def test_audio_url_soft_token_spans(self) -> None:
+        proc = make_processor()
+        content = [
+            {"type": "audio_url", "audio_url": {"url": _make_wav_data_url(samples)}}
+            for samples in (1600, 3200)
+        ]
+        messages = [{"role": "user", "content": content}]
+        prompt = proc.apply_chat_template(messages, tokenize=False)
+        self.assertEqual(prompt.count("<|audio|>"), 2)
+        audios = resolve_multimodal_inputs(messages)["audios"]
+        features = proc(prompt, audios=audios)["input_features"]
+        counts = [(mel.shape[0] + 3) // 4 for mel in features]
+        self.assertNotEqual(counts[0], counts[1])
+        first, second = ["<|audio>" + "<|audio|>" * n + "<audio|>" for n in counts]
+        self.assertEqual(
+            proc.tokenizer.call_args.args[0],
+            f"<bos><|turn>user\n{first}{second}<turn|>\n",
+        )
+
     def test_31b_rejects_audio_input(self) -> None:
-        proc_cls = get_processor_class("gemma4")
-        proc_31b = proc_cls("/data/gemma4_mini_truth/31b")
+        proc_31b = make_processor("31b")
         self.assertFalse(proc_31b.has_audio)
         with self.assertRaises(ValueError):
             proc_31b("hello", audios=[(np.zeros((1, 1600), dtype=np.float32), 16000)])
@@ -452,19 +467,14 @@ class TestGemma4AudioInfer(unittest.TestCase):
             self.assertEqual(tuple(af.shape), (16, 128))
             self.assertEqual(af.dtype, torch.bfloat16)
 
-    def test_metax_audio_forward_alignment(self) -> None:
+    def test_audio_forward_alignment(self) -> None:
         import infinilm._core as core
         from infinilm.cache import StaticKVCacheConfig
         from infinilm.distributed import DistConfig
         from infinilm.infer_engine import InferEngine
         from safetensors.torch import load_file
 
-        try:
-            cnt = core.get_device_count("metax")
-        except RuntimeError:
-            cnt = 0
-        if cnt < 1:
-            self.skipTest("No MetaX GPU attached in current container (no-GPU stage)")
+        device = resolve_device(core)
 
         sys.path.insert(0, os.path.dirname(__file__))
         g = torch.Generator().manual_seed(456)
@@ -480,7 +490,7 @@ class TestGemma4AudioInfer(unittest.TestCase):
 
                 engine = InferEngine(
                     mdir,
-                    device=core.device("metax", 0),
+                    device=core.device(device, 0),
                     distributed_config=DistConfig(1),
                     cache_config=StaticKVCacheConfig(
                         max_batch_size=1, max_cache_len=64
@@ -558,7 +568,7 @@ class TestGemma4AudioInfer(unittest.TestCase):
         mdir = "/data/gemma4_mini_truth/31b"
         engine = InferEngine(
             mdir,
-            device=core.device("metax", 0),
+            device=core.device(device, 0),
             distributed_config=DistConfig(1),
             cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=32),
         )
@@ -589,18 +599,11 @@ class TestGemma4AudioInfer(unittest.TestCase):
             )
         del engine
 
-    def test_metax_audio_zero_cpu_fallback(self) -> None:
+    def test_audio_zero_cpu_fallback(self) -> None:
         import infinilm._core as core
 
-        try:
-            cnt = core.get_device_count("metax")
-        except RuntimeError:
-            cnt = 0
-        if cnt < 1:
-            self.skipTest("No MetaX GPU attached in current container (no-GPU stage)")
+        device = resolve_device(core)
 
-        env = os.environ.copy()
-        env["INFINI_OPS_TRACE_CALLS"] = "1"
         code = """
 import json, torch
 from safetensors.torch import load_file
@@ -611,7 +614,7 @@ from infinilm.infer_engine import InferEngine
 mdir = "/data/gemma4_mini_truth/e2b"
 cfg = json.load(open(f"{mdir}/config.json"))
 aud_tok = int(cfg["audio_token_id"])
-engine = InferEngine(mdir, device=core.device("metax", 0), distributed_config=DistConfig(1),
+engine = InferEngine(mdir, device=core.device(sys.argv[1], 0), distributed_config=DistConfig(1),
                      cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=32))
 weights = load_file(f"{mdir}/model.safetensors", device="cpu")
 req = set(engine.state_dict_keyname())
@@ -629,20 +632,7 @@ engine.forward_raw(
     audio_bound=[core.from_torch(torch.tensor([[1, 4]], dtype=torch.int64))],
     audio_req_ids=[0])
 """
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        trace = proc.stdout + proc.stderr
-        cpu_ops = re.findall(
-            r'(?i)(?:.*"device_type"\s*:\s*"cpu".*|.*device\s*=\s*cpu.*)', trace
-        )
-        metax_ops = re.findall(r"(?i)(?:device_type.*metax|device\s*=\s*metax)", trace)
-        self.assertEqual(len(cpu_ops), 0, f"Detected CPU fallback ops: {cpu_ops[:5]}")
-        self.assertGreater(len(metax_ops), 0, "Expected MetaX ops in trace output")
+        audit_inference(code, device)
 
 
 if __name__ == "__main__":

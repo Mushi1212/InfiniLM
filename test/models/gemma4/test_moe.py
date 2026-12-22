@@ -1,16 +1,14 @@
-"""Gemma 4 26B-A4B MoE 双轨单测：无卡静态/数学真值校验 + MetaX 有卡设备对齐与零 CPU fallback 审计。"""
+"""Gemma 4 26B-A4B MoE 双轨单测：无卡静态/数学真值校验 + MARS/MetaX 有卡设备对齐与零 CPU fallback 审计。"""
 
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
 import unittest
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from gemma4_test_utils import audit_inference, resolve_device
 from safetensors import safe_open
 
 
@@ -302,20 +300,15 @@ class TestGemma4MoE(unittest.TestCase):
             (moe_layer_out.float() - dense_layer_out.float()).abs().max().item(), 1e-3
         )
 
-    def test_metax_moe_forward_alignment(self) -> None:
-        """MetaX 有卡对齐预留测试：Prefill + Decode logits cos > 0.999 与零 CPU fallback 审计。"""
+    def test_moe_forward_alignment(self) -> None:
+        """MARS/MetaX 有卡对齐预留测试：Prefill + Decode logits cos > 0.999 与零 CPU fallback 审计。"""
         import infinilm._core as core
         from infinilm.cache import StaticKVCacheConfig
         from infinilm.distributed import DistConfig
         from infinilm.infer_engine import InferEngine
         from safetensors.torch import load_file
 
-        try:
-            cnt = core.get_device_count("metax")
-        except RuntimeError:
-            cnt = 0
-        if cnt < 1:
-            self.skipTest("No MetaX GPU attached in current container (no-GPU stage)")
+        device = resolve_device(core)
 
         mdir = Path("/data/gemma4_mini_truth/26b_a4b")
         if not mdir.exists():
@@ -327,7 +320,7 @@ class TestGemma4MoE(unittest.TestCase):
         weights = load_file(str(mdir / "model.safetensors"), device="cpu")
         engine = InferEngine(
             str(mdir),
-            device=core.device("metax", 0),
+            device=core.device(device, 0),
             distributed_config=DistConfig(1),
             cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=64),
         )
@@ -371,19 +364,12 @@ class TestGemma4MoE(unittest.TestCase):
         cos = F.cosine_similarity(got_f.reshape(1, -1), ref_f.reshape(1, -1)).item()
         self.assertGreater(cos, 0.999, f"26B-A4B MoE Prefill cos too low: {cos:.6f}")
 
-    def test_metax_moe_zero_cpu_fallback(self) -> None:
-        """MetaX 有卡零 CPU fallback 审计预留测试（INFINI_OPS_TRACE_CALLS=1）。"""
+    def test_moe_zero_cpu_fallback(self) -> None:
+        """MARS/MetaX 有卡零 CPU fallback 审计预留测试（INFINI_OPS_TRACE_CALLS=1）。"""
         import infinilm._core as core
 
-        try:
-            cnt = core.get_device_count("metax")
-        except RuntimeError:
-            cnt = 0
-        if cnt < 1:
-            self.skipTest("No MetaX GPU attached in current container (no-GPU stage)")
+        device = resolve_device(core)
 
-        env = dict(os.environ)
-        env["INFINI_OPS_TRACE_CALLS"] = "1"
         code = (
             "import torch, infinilm._core as core\n"
             "from infinilm.cache import StaticKVCacheConfig\n"
@@ -393,7 +379,7 @@ class TestGemma4MoE(unittest.TestCase):
             "mdir = '/data/gemma4_mini_truth/26b_a4b'\n"
             "truth = torch.load(mdir + '/reference_truth.pt', map_location='cpu', weights_only=False)\n"
             "weights = load_file(mdir + '/model.safetensors', device='cpu')\n"
-            "engine = InferEngine(mdir, device=core.device('metax', 0), distributed_config=DistConfig(1), "
+            "engine = InferEngine(mdir, device=core.device(sys.argv[1], 0), distributed_config=DistConfig(1), "
             "cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=64))\n"
             "req = set(engine.state_dict_keyname())\n"
             "engine.load_state_dict({k: core.from_torch(v) for k, v in weights.items() if k in req}, strict=True)\n"
@@ -405,20 +391,7 @@ class TestGemma4MoE(unittest.TestCase):
             "total_kv_lengths=core.from_torch(torch.tensor([ids.shape[1]], dtype=torch.int32)), "
             "input_offsets=core.from_torch(torch.tensor([0, ids.shape[1]], dtype=torch.int32)))\n"
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        cpu_fb = [
-            line
-            for line in proc.stderr.splitlines()
-            if "INFINI_OPS_TRACE_CALLS" in line
-            and ("cpu" in line.lower() or "fallback" in line.lower())
-        ]
-        self.assertEqual(len(cpu_fb), 0, f"Unexpected CPU fallback: {cpu_fb[:5]}")
+        audit_inference(code, device)
 
 
 if __name__ == "__main__":

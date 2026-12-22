@@ -1,34 +1,69 @@
-"""Gemma 4 纯文本推理单测：含参考真值校验、MetaX Prefill+Decode 自回归对齐与零 CPU fallback 审计。"""
+"""Gemma 4 纯文本推理单测：含参考真值校验、MARS/MetaX Prefill+Decode 自回归对齐与零 CPU fallback 审计。"""
 
 from __future__ import annotations
 
-import re
+import os
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import torch
+from gemma4_test_utils import assert_no_cpu_fallback, make_processor, resolve_device
 from safetensors.torch import load_file
 
 
-def assert_no_cpu_fallback(trace_text: str) -> None:
-    cpu_ops = re.findall(
-        r'(?i)(?:.*"device_type"\s*:\s*"cpu".*|.*device\s*=\s*cpu.*)', trace_text
-    )
-    if cpu_ops:
-        raise AssertionError(
-            "Detected operator-level CPU fallback:\n" + "\n".join(cpu_ops[:10])
-        )
-
-
 class TestGemma4TextInfer(unittest.TestCase):
+    def test_chat_template_bos(self) -> None:
+        messages = [{"role": "user", "content": "Hello"}]
+        for auto_bos in (False, True):
+            with self.subTest(add_bos_token=auto_bos):
+                proc = make_processor(add_bos_token=auto_bos)
+                self.assertIsNone(proc.processor)
+                prompt = proc.apply_chat_template(messages, tokenize=False)
+                expected = "<|turn>user\nHello<turn|>\n"
+                self.assertEqual(prompt, expected if auto_bos else "<bos>" + expected)
+                proc.apply_chat_template(messages)
+                proc.tokenizer.encode.assert_called_once_with(
+                    prompt, add_special_tokens=True
+                )
+
+    def test_device_selection(self) -> None:
+        core = Mock()
+        with patch.dict(os.environ, {"INFINILM_TEST_DEVICE": "metax"}, clear=True):
+            self.assertEqual(resolve_device(core), "metax")
+            core.get_device_count.assert_not_called()
+
+        with patch.dict(os.environ, clear=True):
+            core.get_device_count.return_value = 1
+            self.assertEqual(resolve_device(core), "mars")
+            core.get_device_count.assert_called_once_with("mars")
+
+            core.get_device_count.side_effect = [ValueError(), 1]
+            self.assertEqual(resolve_device(core), "metax")
+
+            core.get_device_count.side_effect = None
+            core.get_device_count.return_value = 0
+            with self.assertRaises(unittest.SkipTest):
+                resolve_device(core)
+
+        for variable, device in (("HPCC_PATH", "mars"), ("MACA_PATH", "metax")):
+            with patch.dict(os.environ, {variable: "/opt/sdk"}, clear=True):
+                self.assertEqual(resolve_device(object()), device)
+
     def test_zero_cpu_fallback_auditor(self) -> None:
-        assert_no_cpu_fallback(
-            '{"operator_name": "Gemm", "device_type": "metax", "implementation": 0}\n'
-        )
-        with self.assertRaises(AssertionError):
-            assert_no_cpu_fallback(
-                '{"operator_name": "Softmax", "device_type": "cpu", "implementation": 0}\n'
-            )
+        for device in ("mars", "metax"):
+            with self.subTest(device=device):
+                trace = f'{{"operator_name": "Gemm", "device_type": "{device}"}}\n'
+                assert_no_cpu_fallback(trace + "cpu=0 cpu_fallback=0", device)
+                for bad in (
+                    "",
+                    trace + "device=cpu",
+                    trace + "cpu=1",
+                    trace + "cpu_fallback=1",
+                    "device=other",
+                ):
+                    with self.assertRaises(AssertionError):
+                        assert_no_cpu_fallback(bad, device)
 
     def test_reference_truth_artifacts_valid(self) -> None:
         truth_dir = Path("/data/gemma4_mini_truth")
@@ -49,18 +84,13 @@ class TestGemma4TextInfer(unittest.TestCase):
                     int(truth["greedy_next_token"]),
                 )
 
-    def test_metax_text_forward_alignment(self) -> None:
+    def test_text_forward_alignment(self) -> None:
         import infinilm._core as core
         from infinilm.cache import StaticKVCacheConfig
         from infinilm.distributed import DistConfig
         from infinilm.infer_engine import InferEngine
 
-        try:
-            cnt = core.get_device_count("metax")
-        except RuntimeError:
-            cnt = 0
-        if cnt < 1:
-            self.skipTest("No MetaX GPU attached in current container (no-GPU stage)")
+        device = resolve_device(core)
 
         for name in ("e2b", "e4b", "31b"):
             with self.subTest(model=name):
@@ -74,7 +104,7 @@ class TestGemma4TextInfer(unittest.TestCase):
 
                 engine = InferEngine(
                     mdir,
-                    device=core.device("metax", 0),
+                    device=core.device(device, 0),
                     distributed_config=DistConfig(1),
                     cache_config=StaticKVCacheConfig(
                         max_batch_size=1, max_cache_len=64

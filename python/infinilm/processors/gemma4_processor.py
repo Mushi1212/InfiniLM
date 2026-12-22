@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from typing import Any
 
 import numpy as np
@@ -15,6 +16,13 @@ from typing_extensions import override
 from ..llm.scheduler import SchedulerOutput
 from ..llm.static_scheduler import StaticSchedulerOutput
 from .basic_llm_processor import BasicLLMProcessor
+
+
+def _expand_placeholders(prompt: str, token: str, replacements: list[str]) -> str:
+    # Match only original placeholders, never soft tokens inside a replacement.
+    pending = iter(replacements)
+    expanded = re.sub(re.escape(token), lambda _: next(pending, token), prompt)
+    return "".join(pending) + expanded
 
 
 def _find_token_bounds(token_ids: list[int], target_token_id: int) -> list[list[int]]:
@@ -287,13 +295,16 @@ class Gemma4Processor(BasicLLMProcessor):
                     fe["per_bin_stddev"], dtype=np.float64
                 ).reshape(1, 1, self.audio_feature_size)
 
+        # Transformers 5.x pre-patches images into [B, N, 768] and its chat
+        # template drops OpenAI audio_url placeholders. Use InfiniLM's template
+        # and preprocessing for Gemma4VisionModel's [1, 3, H, W] RGB input.
+        self.processor = None
         try:
-            self.processor = AutoProcessor.from_pretrained(
+            _hf_proc = AutoProcessor.from_pretrained(
                 model_dir_path, trust_remote_code=True
             )
-            self.tokenizer = self.processor.tokenizer
+            self.tokenizer = _hf_proc.tokenizer
         except Exception:
-            self.processor = None
             try:
                 self.tokenizer = AutoTokenizer.from_pretrained(
                     model_dir_path, trust_remote_code=True
@@ -473,13 +484,6 @@ class Gemma4Processor(BasicLLMProcessor):
         tokenize: bool = True,
         **kwargs,
     ):
-        if self.processor is not None:
-            return self.processor.apply_chat_template(
-                conversation,
-                add_generation_prompt=add_generation_prompt,
-                tokenize=tokenize,
-                **kwargs,
-            )
         enable_thinking = bool(
             (kwargs.get("chat_template_kwargs") or {}).get("enable_thinking", False)
             or kwargs.get("enable_thinking", False)
@@ -489,6 +493,10 @@ class Gemma4Processor(BasicLLMProcessor):
             add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking,
         )
+        if not prompt.startswith("<bos>") and not getattr(
+            self.tokenizer, "add_bos_token", False
+        ):
+            prompt = "<bos>" + prompt
         if not tokenize:
             return prompt
         if self.tokenizer is None:
@@ -522,27 +530,6 @@ class Gemma4Processor(BasicLLMProcessor):
             )
             return dict(enc)
 
-        if self.processor is not None:
-            media_kwargs = {}
-            if images:
-                media_kwargs["images"] = images
-            if audios:
-                # HF AutoProcessor 期望 1D float32 numpy 波形数组（16kHz），与 _load_audio 的 (2D Tensor, sr) 统一转换
-                media_kwargs["audio"] = [
-                    self._normalize_raw_audio(a, target_sr=16000)
-                    .squeeze(0)
-                    .cpu()
-                    .numpy()
-                    for a in audios
-                ]
-            results = self.processor(
-                text=prompt,
-                return_tensors=return_tensors or "pt",
-                **media_kwargs,
-                **kwargs,
-            )
-            return dict(results)
-
         if self.tokenizer is None:
             raise RuntimeError(
                 "Gemma4Processor: neither AutoProcessor nor AutoTokenizer is available"
@@ -555,29 +542,25 @@ class Gemma4Processor(BasicLLMProcessor):
             out["pixel_values"] = pv
             out["tgt_sizes"] = tgt
             unit = self.patch_size * self.pooling_kernel_size
+            replacements = []
             for pv_t in pv:
                 _, _, h, w = pv_t.shape
                 n_soft = (h // unit) * (w // unit)
-                replacement = "<|image>" + ("<|image|>" * n_soft) + "<image|>"
-                if "<|image|>" in expanded_prompt:
-                    expanded_prompt = expanded_prompt.replace(
-                        "<|image|>", replacement, 1
-                    )
-                else:
-                    expanded_prompt = replacement + expanded_prompt
+                replacements.append("<|image>" + ("<|image|>" * n_soft) + "<image|>")
+            expanded_prompt = _expand_placeholders(
+                expanded_prompt, "<|image|>", replacements
+            )
         if audios:
             afs = self._preprocess_audios_fallback(audios)
             out["input_features"] = afs
+            replacements = []
             for af_t in afs:
                 t_frames = af_t.shape[0] if af_t.ndim == 2 else af_t.shape[1]
                 n_soft = ((t_frames + 1) // 2 + 1) // 2
-                replacement = "<|audio>" + ("<|audio|>" * n_soft) + "<audio|>"
-                if "<|audio|>" in expanded_prompt:
-                    expanded_prompt = expanded_prompt.replace(
-                        "<|audio|>", replacement, 1
-                    )
-                else:
-                    expanded_prompt = replacement + expanded_prompt
+                replacements.append("<|audio>" + ("<|audio|>" * n_soft) + "<audio|>")
+            expanded_prompt = _expand_placeholders(
+                expanded_prompt, "<|audio|>", replacements
+            )
 
         enc = self.tokenizer(
             expanded_prompt,

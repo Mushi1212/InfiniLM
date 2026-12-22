@@ -1,4 +1,4 @@
-"""Gemma 4 图文推理单测：验证单图/多图动态分辨率预处理、MetaX Vision 对齐、多图/变分辨率不 crash 及零 CPU fallback。"""
+"""Gemma 4 图文推理单测：验证单图/多图动态分辨率预处理、MARS/MetaX Vision 对齐、多图/变分辨率不 crash 及零 CPU fallback。"""
 
 from __future__ import annotations
 
@@ -8,18 +8,16 @@ import io
 import json
 import math
 import os
-import re
-import subprocess
 import sys
 import unittest
 
 import torch
 import torch.nn.functional as F
+from gemma4_test_utils import audit_inference, make_processor, resolve_device
 from infinilm.multimodal.multimodal import (
     has_multimodal_inputs,
     resolve_multimodal_inputs,
 )
-from infinilm.processors.processor import get_processor_class
 from PIL import Image
 
 
@@ -361,8 +359,7 @@ class TestGemma4ImageInfer(unittest.TestCase):
         resolved = resolve_multimodal_inputs(msgs)
         self.assertEqual(len(resolved["images"]), 2)
 
-        proc_cls = get_processor_class("gemma4")
-        proc = proc_cls("/data/gemma4_mini_truth/e2b")
+        proc = make_processor()
         pvs, tgts = proc._preprocess_images_fallback(resolved["images"])
         self.assertEqual(len(pvs), 2)
         self.assertEqual(len(tgts), 2)
@@ -377,6 +374,24 @@ class TestGemma4ImageInfer(unittest.TestCase):
         self.assertEqual(len(rgba_pvs), 1)
         self.assertEqual(rgba_pvs[0].shape[1], 3)
         self.assertEqual(len(rgba_tgts), 1)
+
+    def test_multi_image_soft_token_spans(self) -> None:
+        proc = make_processor()
+        images = [Image.new("RGB", size) for size in ((32, 32), (64, 32))]
+        prompt = "first <|image|> second <|image|>"
+        pixels = proc(prompt, images=images)["pixel_values"]
+        unit = proc.patch_size * proc.pooling_kernel_size
+        counts = [
+            (h // unit) * (w // unit) for _, _, h, w in (pv.shape for pv in pixels)
+        ]
+        self.assertNotEqual(counts[0], counts[1])
+        first, second = ["<|image>" + "<|image|>" * n + "<image|>" for n in counts]
+        self.assertEqual(
+            proc.tokenizer.call_args.args[0], f"first {first} second {second}"
+        )
+
+        proc("first <|image|>", images=images)
+        self.assertEqual(proc.tokenizer.call_args.args[0], f"{second}first {first}")
 
     def test_hf_tensor_normalization_no_bool_ambiguity(self) -> None:
         from infinilm.processors.gemma4_processor import (
@@ -395,19 +410,14 @@ class TestGemma4ImageInfer(unittest.TestCase):
             self.assertEqual(pv.dtype, torch.bfloat16)
             self.assertEqual(tgt.tolist(), [2, 2])
 
-    def test_metax_image_forward_alignment(self) -> None:
+    def test_image_forward_alignment(self) -> None:
         import infinilm._core as core
         from infinilm.cache import StaticKVCacheConfig
         from infinilm.distributed import DistConfig
         from infinilm.infer_engine import InferEngine
         from safetensors.torch import load_file
 
-        try:
-            cnt = core.get_device_count("metax")
-        except RuntimeError:
-            cnt = 0
-        if cnt < 1:
-            self.skipTest("No MetaX GPU attached in current container (no-GPU stage)")
+        device = resolve_device(core)
 
         sys.path.insert(0, os.path.dirname(__file__))
         g = torch.Generator().manual_seed(123)
@@ -422,7 +432,7 @@ class TestGemma4ImageInfer(unittest.TestCase):
 
                 engine = InferEngine(
                     mdir,
-                    device=core.device("metax", 0),
+                    device=core.device(device, 0),
                     distributed_config=DistConfig(1),
                     cache_config=StaticKVCacheConfig(
                         max_batch_size=1, max_cache_len=64
@@ -560,18 +570,11 @@ class TestGemma4ImageInfer(unittest.TestCase):
                     )
                 del engine
 
-    def test_metax_image_zero_cpu_fallback(self) -> None:
+    def test_image_zero_cpu_fallback(self) -> None:
         import infinilm._core as core
 
-        try:
-            cnt = core.get_device_count("metax")
-        except RuntimeError:
-            cnt = 0
-        if cnt < 1:
-            self.skipTest("No MetaX GPU attached in current container (no-GPU stage)")
+        device = resolve_device(core)
 
-        env = os.environ.copy()
-        env["INFINI_OPS_TRACE_CALLS"] = "1"
         code = """
 import json, torch
 from safetensors.torch import load_file
@@ -582,7 +585,7 @@ from infinilm.infer_engine import InferEngine
 mdir = "/data/gemma4_mini_truth/e2b"
 cfg = json.load(open(f"{mdir}/config.json"))
 img_tok = int(cfg["image_token_id"])
-engine = InferEngine(mdir, device=core.device("metax", 0), distributed_config=DistConfig(1),
+engine = InferEngine(mdir, device=core.device(sys.argv[1], 0), distributed_config=DistConfig(1),
                      cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=32))
 weights = load_file(f"{mdir}/model.safetensors", device="cpu")
 req = set(engine.state_dict_keyname())
@@ -601,22 +604,9 @@ engine.forward(
     tgt_sizes=[core.from_torch(torch.tensor([4, 4], dtype=torch.int64))],
     image_req_ids=[0], temperature=1.0, top_k=1, top_p=1.0)
 """
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        trace = proc.stdout + proc.stderr
-        cpu_ops = re.findall(
-            r'(?i)(?:.*"device_type"\s*:\s*"cpu".*|.*device\s*=\s*cpu.*)', trace
-        )
-        metax_ops = re.findall(r"(?i)(?:device_type.*metax|device\s*=\s*metax)", trace)
-        self.assertEqual(len(cpu_ops), 0, f"Detected CPU fallback ops: {cpu_ops[:5]}")
-        self.assertGreater(len(metax_ops), 0, "Expected MetaX ops in trace output")
+        audit_inference(code, device)
 
-    def test_metax_31b_multi_image_fp32_exactness(self) -> None:
+    def test_31b_multi_image_fp32_exactness(self) -> None:
         import tempfile
         from pathlib import Path
 
@@ -626,12 +616,7 @@ engine.forward(
         from infinilm.infer_engine import InferEngine
         from safetensors.torch import load_file
 
-        try:
-            cnt = core.get_device_count("metax")
-        except RuntimeError:
-            cnt = 0
-        if cnt < 1:
-            self.skipTest("No MetaX GPU attached in current container (no-GPU stage)")
+        device = resolve_device(core)
 
         sys.path.insert(0, os.path.dirname(__file__))
         base_weights = load_file(
@@ -651,7 +636,7 @@ engine.forward(
             Path(td, "config.json").write_text(json.dumps(cfg), encoding="utf-8")
             engine = InferEngine(
                 td,
-                device=core.device("metax", 0),
+                device=core.device(device, 0),
                 distributed_config=DistConfig(1),
                 cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=64),
             )
