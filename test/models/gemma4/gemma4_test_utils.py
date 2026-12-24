@@ -31,7 +31,7 @@ def make_processor(model="e2b", *, add_bos_token=False):
 
 
 def resolve_device(core) -> str:
-    backends = {"mars": "HPCC_PATH", "metax": "MACA_PATH"}
+    backends = {"mars": "HPCC_PATH", "metax": "MACA_PATH", "nvidia": "CUDA_HOME"}
     requested = os.getenv("INFINILM_TEST_DEVICE", "").strip().lower()
     if requested:
         if requested not in backends:
@@ -45,7 +45,7 @@ def resolve_device(core) -> str:
         except (AttributeError, RuntimeError, ValueError):
             if os.getenv(path_var):
                 return device
-    raise unittest.SkipTest("No MARS or MetaX device available")
+    raise unittest.SkipTest("No MARS, MetaX or NVIDIA device available")
 
 
 def assert_no_cpu_fallback(trace: str, device: str) -> None:

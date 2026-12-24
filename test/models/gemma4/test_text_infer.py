@@ -1,4 +1,4 @@
-"""Gemma 4 纯文本推理单测：含参考真值校验、MARS/MetaX Prefill+Decode 自回归对齐与零 CPU fallback 审计。"""
+"""Gemma 4 纯文本推理单测：含参考真值校验、MARS/MetaX/NVIDIA Prefill+Decode 自回归对齐与零 CPU fallback 审计。"""
 
 from __future__ import annotations
 
@@ -41,17 +41,23 @@ class TestGemma4TextInfer(unittest.TestCase):
             core.get_device_count.side_effect = [ValueError(), 1]
             self.assertEqual(resolve_device(core), "metax")
 
+            core.get_device_count.side_effect = [0, 0, 1]
+            self.assertEqual(resolve_device(core), "nvidia")
             core.get_device_count.side_effect = None
             core.get_device_count.return_value = 0
             with self.assertRaises(unittest.SkipTest):
                 resolve_device(core)
 
-        for variable, device in (("HPCC_PATH", "mars"), ("MACA_PATH", "metax")):
+        for variable, device in (
+            ("HPCC_PATH", "mars"),
+            ("MACA_PATH", "metax"),
+            ("CUDA_HOME", "nvidia"),
+        ):
             with patch.dict(os.environ, {variable: "/opt/sdk"}, clear=True):
                 self.assertEqual(resolve_device(object()), device)
 
     def test_zero_cpu_fallback_auditor(self) -> None:
-        for device in ("mars", "metax"):
+        for device in ("mars", "metax", "nvidia"):
             with self.subTest(device=device):
                 trace = f'{{"operator_name": "Gemm", "device_type": "{device}"}}\n'
                 assert_no_cpu_fallback(trace + "cpu=0 cpu_fallback=0", device)
