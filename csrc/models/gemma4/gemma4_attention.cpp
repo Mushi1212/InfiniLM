@@ -562,8 +562,11 @@ Tensor Gemma4Attention::forward(
                 infinilm::execution::submit<infini::ops::Copy>(
                     runtime, infini::ops::Copy::DefaultConfig(dev_type), v_bhsd, false, v_slot);
                 if (past_len > 0) {
-                    k_bhsd = k_cache->narrow({{0, 0, bsz}, {2, 0, full_len}})->contiguous(runtime);
-                    v_bhsd = v_cache->narrow({{0, 0, bsz}, {2, 0, full_len}})->contiguous(runtime);
+                    // Keep the cache-backed strided [bsz, kv_heads, full_len, head_dim] view.
+                    // BlasGemm consumes ldb=head_dim and batch_stride=cache_cap*head_dim directly,
+                    // avoiding a contiguous KV readback copy on full-attention decode steps.
+                    k_bhsd = k_cache->narrow({{0, 0, bsz}, {2, 0, full_len}});
+                    v_bhsd = v_cache->narrow({{0, 0, bsz}, {2, 0, full_len}});
                 }
             }
         }
@@ -661,9 +664,16 @@ Tensor Gemma4Attention::forward(
         }
     }
 
-    auto attn_out = attn_bhsd->permute({0, 2, 1, 3})
-                        ->contiguous(runtime)
-                        ->view({bsz, seq_len, num_heads_ * head_dim_});
+    Tensor attn_out;
+    if (seq_len == 1 && attn_bhsd->is_contiguous()) {
+        // With seq_len == 1, contiguous [bsz, H, 1, D] and [bsz, 1, H, D] share the
+        // same physical element order; view directly without permute/copy.
+        attn_out = attn_bhsd->view({bsz, seq_len, num_heads_ * head_dim_});
+    } else {
+        attn_out = attn_bhsd->permute({0, 2, 1, 3})
+                       ->contiguous(runtime)
+                       ->view({bsz, seq_len, num_heads_ * head_dim_});
+    }
     return o_proj_->forward(runtime, attn_out);
 }
 

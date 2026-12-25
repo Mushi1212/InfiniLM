@@ -229,10 +229,19 @@ Tensor Gemma4TextModel::forward_from_embeds(
         const auto &cs = cfg_.is_sliding(i) ? sliding_cos_sin_cache_ : full_cos_sin_cache_;
         std::optional<Tensor> pli_slice;
         if (per_layer_inputs.has_value()) {
-            pli_slice = per_layer_inputs.value()
-                            ->narrow({{2, i, 1}})
-                            ->contiguous(runtime)
-                            ->view({bsz, seq_len, cfg_.hidden_size_per_layer_input});
+            const size_t ple_dim = cfg_.hidden_size_per_layer_input;
+            auto pli = per_layer_inputs.value()->narrow({{2, i, 1}});
+            if (bsz == 1 && seq_len == 1 && pli->stride(3) == 1) {
+                // Single decode token: the D elements of this layer's slice are physically
+                // contiguous; assign canonical contiguous strides to avoid a device copy.
+                pli_slice = pli->as_strided(
+                    {bsz, seq_len, ple_dim},
+                    {static_cast<infinilm::runtime::Stride>(seq_len * ple_dim),
+                     static_cast<infinilm::runtime::Stride>(ple_dim),
+                     static_cast<infinilm::runtime::Stride>(1)});
+            } else {
+                pli_slice = pli->contiguous(runtime)->view({bsz, seq_len, ple_dim});
+            }
         }
         hidden = layers_[i]->forward(
             runtime, std::move(hidden), pos_ids, cs,
