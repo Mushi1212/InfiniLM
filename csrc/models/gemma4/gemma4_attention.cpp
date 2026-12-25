@@ -4,6 +4,7 @@
 #include <base/add.h>
 #include <base/cast.h>
 #include <base/cat.h>
+#include <base/causal_window_softmax.h>
 #include <base/clamp.h>
 #include <base/conv1d.h>
 #include <base/conv2d.h>
@@ -554,60 +555,67 @@ Tensor Gemma4Attention::forward(
         auto scores = detail::run_gemm(runtime, Q, K_t, 1.0f);
         auto scores_3d = scores->view({bsz * num_heads_, q_len, total_len});
 
-        if (seq_len > 1) {
-            const size_t past_off = total_len - seq_len;
-            const int64_t causal_diag = static_cast<int64_t>(past_off + q_start);
-            const bool apply_bidir = is_sliding_ && use_bidir_vision_ && vision_ranges != nullptr && !vision_ranges->empty();
+        const size_t past_off = total_len - seq_len;
+        const int64_t causal_diag = static_cast<int64_t>(past_off + q_start);
+        const bool apply_bidir = is_sliding_ && use_bidir_vision_ && vision_ranges != nullptr && !vision_ranges->empty();
+        if (!apply_bidir && detail::use_fused_kernels(runtime, scores_3d)) {
+            // Decode already reads the valid cache range, including any ring-buffer wrap.
+            const int64_t window = seq_len > 1 && is_sliding_ ? static_cast<int64_t>(sliding_window_) : 0;
+            infinilm::execution::submit<infini::ops::CausalWindowSoftmax>(
+                runtime, RecordingPolicy::DeviceOnly, infini::ops::CausalWindowSoftmax::DefaultConfig(dev_type),
+                scores_3d, causal_diag, window, scores_3d);
+        } else {
+            if (seq_len > 1) {
+                auto mask = detail::make_filled_tensor(runtime, {q_len, total_len}, scores_3d->dtype(),
+                                                       -std::numeric_limits<double>::infinity());
+                infinilm::execution::submit<infini::ops::Triu>(
+                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
+                    mask, causal_diag + 1, mask);
 
-            auto mask = detail::make_filled_tensor(runtime, {q_len, total_len}, scores_3d->dtype(),
-                                                   -std::numeric_limits<double>::infinity());
-            infinilm::execution::submit<infini::ops::Triu>(
-                runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
-                mask, causal_diag + 1, mask);
-
-            if (apply_bidir) {
-                for (const auto &rng : *vision_ranges) {
-                    const size_t st = rng.first;
-                    const size_t en = std::min(rng.second, seq_len);
-                    const size_t r_st = std::max(st, q_start);
-                    const size_t r_en = std::min(en, q_start + q_len);
-                    if (r_en > r_st && en > st && past_off + en <= total_len) {
-                        auto blk = mask->narrow({{0, r_st - q_start, r_en - r_st}, {1, past_off + st, en - st}});
-                        infinilm::execution::submit<infini::ops::Fill>(
-                            runtime, RecordingPolicy::DeviceOnly, infini::ops::Fill::DefaultConfig(dev_type),
-                            blk, 0.0, blk);
+                if (apply_bidir) {
+                    for (const auto &rng : *vision_ranges) {
+                        const size_t st = rng.first;
+                        const size_t en = std::min(rng.second, seq_len);
+                        const size_t r_st = std::max(st, q_start);
+                        const size_t r_en = std::min(en, q_start + q_len);
+                        if (r_en > r_st && en > st && past_off + en <= total_len) {
+                            auto blk = mask->narrow({{0, r_st - q_start, r_en - r_st}, {1, past_off + st, en - st}});
+                            infinilm::execution::submit<infini::ops::Fill>(
+                                runtime, RecordingPolicy::DeviceOnly, infini::ops::Fill::DefaultConfig(dev_type),
+                                blk, 0.0, blk);
+                        }
                     }
-                }
-            } else {
-                infinilm::execution::submit<infini::ops::Tril>(
-                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
-                    scores_3d, causal_diag, scores_3d);
-            }
-            infinilm::execution::submit<infini::ops::Add>(
-                runtime, RecordingPolicy::DeviceOnly, infini::ops::Add::DefaultConfig(dev_type),
-                scores_3d, mask, scores_3d);
-
-            if (is_sliding_ && total_len > sliding_window_) {
-                const int64_t sw_diag = causal_diag - static_cast<int64_t>(sliding_window_);
-                auto sw_mask = detail::make_filled_tensor(runtime, {q_len, total_len}, scores_3d->dtype(),
-                                                          -std::numeric_limits<double>::infinity());
-                infinilm::execution::submit<infini::ops::Tril>(
-                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
-                    sw_mask, sw_diag, sw_mask);
-                if (!apply_bidir) {
-                    infinilm::execution::submit<infini::ops::Triu>(
-                        runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
-                        scores_3d, sw_diag + 1, scores_3d);
+                } else {
+                    infinilm::execution::submit<infini::ops::Tril>(
+                        runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
+                        scores_3d, causal_diag, scores_3d);
                 }
                 infinilm::execution::submit<infini::ops::Add>(
                     runtime, RecordingPolicy::DeviceOnly, infini::ops::Add::DefaultConfig(dev_type),
-                    scores_3d, sw_mask, scores_3d);
-            }
-        }
+                    scores_3d, mask, scores_3d);
 
-        infinilm::execution::submit<infini::ops::Softmax>(
-            runtime, RecordingPolicy::DeviceOnly, infini::ops::Softmax::DefaultConfig(dev_type),
-            scores_3d, int64_t{-1}, std::optional<infini::ops::DataType>{}, scores_3d);
+                if (is_sliding_ && total_len > sliding_window_) {
+                    const int64_t sw_diag = causal_diag - static_cast<int64_t>(sliding_window_);
+                    auto sw_mask = detail::make_filled_tensor(runtime, {q_len, total_len}, scores_3d->dtype(),
+                                                              -std::numeric_limits<double>::infinity());
+                    infinilm::execution::submit<infini::ops::Tril>(
+                        runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
+                        sw_mask, sw_diag, sw_mask);
+                    if (!apply_bidir) {
+                        infinilm::execution::submit<infini::ops::Triu>(
+                            runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
+                            scores_3d, sw_diag + 1, scores_3d);
+                    }
+                    infinilm::execution::submit<infini::ops::Add>(
+                        runtime, RecordingPolicy::DeviceOnly, infini::ops::Add::DefaultConfig(dev_type),
+                        scores_3d, sw_mask, scores_3d);
+                }
+            }
+
+            infinilm::execution::submit<infini::ops::Softmax>(
+                runtime, RecordingPolicy::DeviceOnly, infini::ops::Softmax::DefaultConfig(dev_type),
+                scores_3d, int64_t{-1}, std::optional<infini::ops::DataType>{}, scores_3d);
+        }
 
         return detail::run_gemm(runtime, scores, V, 1.0f)->view({bsz, num_heads_, q_len, head_dim_});
     };
