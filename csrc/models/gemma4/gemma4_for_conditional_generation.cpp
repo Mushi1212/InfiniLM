@@ -3,6 +3,7 @@
 #include "../../global_state/global_state.hpp"
 #include "../models_registry.hpp"
 #include <base/copy.h>
+#include <base/logit_softcap.h>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -296,8 +297,13 @@ InfinilmModel::Output Gemma4ForConditionalGeneration::forward(
     auto embed_w_t = model_->embed_tokens_weight()->permute({1, 0});
     auto logits = detail::run_gemm(runtime, hidden, embed_w_t, 1.0f);
 
-    // 原生 FP32 final_logit_softcapping：cap * tanh(logits_f32 / cap)（使用 MetaX slot 0 Cast + Tanh）
-    if (cfg_.text.final_logit_softcapping > 0.0) {
+    // Keep FP32 intermediate arithmetic even for a reduced-precision LM head.
+    const double cap = cfg_.text.final_logit_softcapping;
+    if (cap > 0.0 && detail::use_fused_kernels(runtime, logits)) {
+        infinilm::execution::submit<infini::ops::LogitSoftcap>(
+            runtime, RecordingPolicy::DeviceOnly, infini::ops::LogitSoftcap::DefaultConfig(runtime.device().type()),
+            logits, cap, logits);
+    } else if (cap > 0.0) {
         auto logits_f32 = detail::run_cast(runtime, logits, DataType::kFloat32);
         logits_f32 = detail::run_mul_scalar_buf(runtime, logits_f32, softcap_inv_f32_buf_);
         logits_f32 = detail::run_tanh(runtime, logits_f32);
