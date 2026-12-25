@@ -4,6 +4,7 @@
 #include <base/embedding.h>
 #include <base/moe_align_block_size.h>
 #include <base/moe_fused_dense.h>
+#include <base/rms_norm_mul.h>
 #include <base/topk_softmax.h>
 #include <cmath>
 #include <stdexcept>
@@ -58,10 +59,17 @@ Gemma4RouterOutput Gemma4Router::forward(Runtime &runtime,
     const size_t num_tokens = hidden_states->size(0);
     const auto dev_type = runtime.device().type();
 
-    auto normed = detail::run_rmsnorm_with_weight(runtime, hidden_states, norm_ones_, rms_norm_eps_);
-    auto scale_bcast = scale_.tensor()->as_strided({num_tokens, hidden_size_}, {0, 1});
-    auto scaled = detail::run_mul(runtime, normed, scale_bcast);
-    scaled = detail::run_mul_scalar_buf(runtime, scaled, root_size_inv_buf_);
+    Tensor scaled;
+    if (detail::use_fused_kernels(runtime, hidden_states) && hidden_states->dtype() == dtype_) {
+        scaled = Tensor::empty(runtime, hidden_states->shape(), dtype_);
+        infinilm::execution::submit<infini::ops::RmsNormMul>(runtime, RecordingPolicy::DeviceOnly,
+                                                             infini::ops::RmsNormMul::DefaultConfig(dev_type), hidden_states, static_cast<float>(rms_norm_eps_), scale_.tensor(), root_size_inv_buf_, scaled);
+    } else {
+        auto normed = detail::run_rmsnorm_with_weight(runtime, hidden_states, norm_ones_, rms_norm_eps_);
+        auto scale_bcast = scale_.tensor()->as_strided({num_tokens, hidden_size_}, {0, 1});
+        scaled = detail::run_mul(runtime, normed, scale_bcast);
+        scaled = detail::run_mul_scalar_buf(runtime, scaled, root_size_inv_buf_);
+    }
 
     auto expert_scores = proj_->forward(runtime, scaled); // [T, E]
 
