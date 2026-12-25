@@ -126,25 +126,17 @@ Tensor Gemma4TextDecoderLayer::forward(
         // Routed Experts 分支：Router 接收未 Norm 的 residual，Experts 接收 pre_feedforward_layernorm_2(residual)
         auto x_moe = pre_feedforward_layernorm_2_->forward(runtime, residual);
         auto h_moe = moe_->forward(runtime, residual, x_moe);
-        h_moe = post_feedforward_layernorm_2_->forward(runtime, h_moe);
         // 双分支相加后统一过 post_feedforward_layernorm 与残差相加
-        mlp_out = detail::run_add(runtime, h_shared, h_moe);
+        mlp_out = detail::run_post_norm(runtime, *post_feedforward_layernorm_2_, h_moe, h_shared);
     }
-    mlp_out = post_feedforward_layernorm_->forward(runtime, mlp_out);
-    auto h = detail::run_add(runtime, residual, mlp_out);
-
-    // 3. PLE 门控残差（仅 E2B / E4B）
+    // Only the final residual in each layer receives layer_scalar.
     if (enable_ple_ && per_layer_input != nullptr) {
-        residual = h;
+        auto h = detail::run_post_norm(runtime, *post_feedforward_layernorm_, mlp_out, residual);
         auto g_ple = detail::run_gated_gelu(runtime, per_layer_input_gate_->forward(runtime, h), *per_layer_input);
         auto p_ple = per_layer_projection_->forward(runtime, g_ple);
-        p_ple = post_per_layer_input_norm_->forward(runtime, p_ple);
-        h = detail::run_add(runtime, residual, p_ple);
+        return detail::run_post_norm(runtime, *post_per_layer_input_norm_, p_ple, h, layer_scalar_.tensor());
     }
-
-    // 4. 每层输出标量缩放 layer_scalar
-    h = detail::run_mul_scalar_buf(runtime, h, layer_scalar_.tensor());
-    return h;
+    return detail::run_post_norm(runtime, *post_feedforward_layernorm_, mlp_out, residual, layer_scalar_.tensor());
 }
 
 Gemma4TextModel::Gemma4TextModel(Runtime &runtime,
@@ -200,8 +192,7 @@ std::optional<Tensor> Gemma4TextModel::compute_per_layer_inputs(
     Tensor scaled_mut = scaled_embeds;
     auto proj = per_layer_model_projection_->forward(runtime, scaled_mut);
     proj = detail::run_mul_scalar_buf(runtime, proj, ple_proj_scale_buf_)->view({ple_rows, ple_dim});
-    proj = per_layer_projection_norm_->forward(runtime, proj);
-    return detail::run_mul_scalar_buf(runtime, detail::run_add(runtime, proj, ple_tok), ple_combine_scale_buf_)
+    return detail::run_post_norm(runtime, *per_layer_projection_norm_, proj, ple_tok, ple_combine_scale_buf_)
         ->view({bsz, seq_len, cfg_.num_hidden_layers, ple_dim});
 }
 

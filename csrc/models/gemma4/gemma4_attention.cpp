@@ -18,6 +18,7 @@
 #include <base/pad.h>
 #include <base/relu.h>
 #include <base/rms_norm.h>
+#include <base/rms_norm_add_mul.h>
 #include <base/rms_norm_rotary_embedding.h>
 #include <base/rotary_embedding.h>
 #include <base/sigmoid.h>
@@ -122,6 +123,19 @@ Tensor run_gated_gelu(Runtime &runtime, Tensor gate, const Tensor &up) {
         runtime, RecordingPolicy::DeviceOnly, infini::ops::GeluTanhMul::DefaultConfig(runtime.device().type()),
         gate, up, gate);
     return gate;
+}
+
+Tensor run_post_norm(Runtime &runtime, const RMSNorm &norm, const Tensor &input, const Tensor &residual, const std::optional<Tensor> &scale) {
+    if (!use_fused_kernels(runtime, input) || !residual->is_contiguous() || norm.weight()->dtype() != input->dtype()
+        || residual->dtype() != input->dtype() || (scale && (*scale)->dtype() != input->dtype())) {
+        auto sum = run_add(runtime, residual, norm.forward(runtime, input));
+        return scale ? run_mul_scalar_buf(runtime, sum, *scale) : sum;
+    }
+    auto out = Tensor::empty(runtime, input->shape(), input->dtype());
+    infinilm::execution::submit<infini::ops::RmsNormAddMul>(
+        runtime, RecordingPolicy::DeviceOnly, infini::ops::RmsNormAddMul::DefaultConfig(runtime.device().type()),
+        input, norm.weight(), static_cast<float>(norm.eps()), residual, scale, out);
+    return out;
 }
 
 Tensor run_gelu_tanh(Runtime &runtime, const Tensor &x) {

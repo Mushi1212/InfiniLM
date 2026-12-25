@@ -53,6 +53,7 @@ bool use_fused_kernels(infinilm::runtime::Runtime &runtime, const infinilm::runt
 
 // Consumes the gate projection, which may be overwritten in place.
 infinilm::runtime::Tensor run_gated_gelu(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor gate, const infinilm::runtime::Tensor &up);
+infinilm::runtime::Tensor run_post_norm(infinilm::runtime::Runtime &runtime, const infinilm::layers::RMSNorm &norm, const infinilm::runtime::Tensor &input, const infinilm::runtime::Tensor &residual, const std::optional<infinilm::runtime::Tensor> &scale = std::nullopt);
 
 infinilm::runtime::Tensor run_gelu_tanh(
     infinilm::runtime::Runtime &runtime,
