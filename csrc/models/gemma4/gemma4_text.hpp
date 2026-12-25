@@ -27,9 +27,10 @@ public:
                            infinilm::runtime::DataType dtype,
                            const engine::distributed::RankInfo &rank);
 
+    // Consumes the residual buffer for the fused attention residual update.
     infinilm::runtime::Tensor forward(
         infinilm::runtime::Runtime &runtime,
-        const infinilm::runtime::Tensor &hidden_states,
+        infinilm::runtime::Tensor &&hidden_states,
         const infinilm::runtime::Tensor &pos_ids,
         const infinilm::runtime::Tensor &cos_sin_cache,
         const infinilm::runtime::Tensor *per_layer_input,

@@ -100,7 +100,7 @@ Gemma4TextDecoderLayer::Gemma4TextDecoderLayer(Runtime &runtime,
 
 Tensor Gemma4TextDecoderLayer::forward(
     Runtime &runtime,
-    const Tensor &hidden_states,
+    Tensor &&hidden_states,
     const Tensor &pos_ids,
     const Tensor &cos_sin_cache,
     const Tensor *per_layer_input,
@@ -109,16 +109,15 @@ Tensor Gemma4TextDecoderLayer::forward(
     global_state::ForwardContext &forward_context,
     const std::vector<std::pair<size_t, size_t>> *vision_ranges) const {
     // 1. 自注意力块
-    auto residual = hidden_states;
-    auto x = input_layernorm_->forward(runtime, hidden_states);
+    auto residual = std::move(hidden_states);
+    auto x = input_layernorm_->forward(runtime, residual);
     auto attn_out = self_attn_->forward(
         runtime, x, pos_ids, cos_sin_cache, shared_kv_states, past_len, forward_context, vision_ranges);
     attn_out = post_attention_layernorm_->forward(runtime, attn_out);
-    auto h = detail::run_add(runtime, residual, attn_out);
+    auto x_ff = std::move(attn_out);
 
-    // 2. MLP / MoE 块（对齐 HF Gemma4TextDecoderLayer：Dense 与 MoE 严格隔离，Shared Expert 不送入路由）
-    residual = h;
-    auto x_ff = pre_feedforward_layernorm_->forward(runtime, h);
+    // 2. 融合残差加法和前馈层 RMSNorm。residual 保留归一化前的和，供 MoE 和后续残差使用。
+    pre_feedforward_layernorm_->forward_inplace(runtime, x_ff, residual);
     auto gate = gate_proj_->forward(runtime, x_ff);
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
@@ -144,7 +143,7 @@ Tensor Gemma4TextDecoderLayer::forward(
         mlp_out = detail::run_add(runtime, h_shared, h_moe);
     }
     mlp_out = post_feedforward_layernorm_->forward(runtime, mlp_out);
-    h = detail::run_add(runtime, residual, mlp_out);
+    auto h = detail::run_add(runtime, residual, mlp_out);
 
     // 3. PLE 门控残差（仅 E2B / E4B）
     if (enable_ple_ && per_layer_input != nullptr) {
@@ -258,7 +257,7 @@ Tensor Gemma4TextModel::forward_from_embeds(
                             ->view({bsz, seq_len, cfg_.hidden_size_per_layer_input});
         }
         hidden = layers_[i]->forward(
-            runtime, hidden, pos_ids, cs,
+            runtime, std::move(hidden), pos_ids, cs,
             pli_slice ? &(*pli_slice) : nullptr,
             shared_kv_states, past_len, forward_context, vision_ranges);
     }
