@@ -11,6 +11,7 @@
 #include <base/copy.h>
 #include <base/fill.h>
 #include <base/gelu.h>
+#include <base/gelu_tanh_mul.h>
 #include <base/gemm.h>
 #include <base/layer_norm.h>
 #include <base/mul.h>
@@ -111,6 +112,16 @@ bool use_fused_kernels(Runtime &runtime, const Tensor &x) {
     return (type == Device::Type::kMetax || type == Device::Type::kNvidia || type == Device::Type::kMars)
         && (x->dtype() == DataType::kBFloat16 || x->dtype() == DataType::kFloat16 || x->dtype() == DataType::kFloat32)
         && x->is_contiguous();
+}
+
+Tensor run_gated_gelu(Runtime &runtime, Tensor gate, const Tensor &up) {
+    if (!use_fused_kernels(runtime, gate) || !up->is_contiguous() || gate->shape() != up->shape() || gate->dtype() != up->dtype()) {
+        return run_mul(runtime, run_gelu_tanh(runtime, gate), up);
+    }
+    infinilm::execution::submit<infini::ops::GeluTanhMul>(
+        runtime, RecordingPolicy::DeviceOnly, infini::ops::GeluTanhMul::DefaultConfig(runtime.device().type()),
+        gate, up, gate);
+    return gate;
 }
 
 Tensor run_gelu_tanh(Runtime &runtime, const Tensor &x) {

@@ -132,9 +132,9 @@ Tensor Gemma4VisionEncoderLayer::forward(Runtime &runtime,
     // 2. Vision MLP（gelu_pytorch_tanh 门控）
     residual = h;
     auto x_ff = pre_feedforward_layernorm_->forward(runtime, h);
-    auto gate = detail::run_gelu_tanh(runtime, gate_proj_->forward(runtime, x_ff));
-    auto up = up_proj_->forward(runtime, x_ff);
-    auto mlp_out = down_proj_->forward(runtime, detail::run_mul(runtime, gate, up));
+    auto gate = gate_proj_->forward(runtime, x_ff);
+    auto gated = detail::run_gated_gelu(runtime, std::move(gate), up_proj_->forward(runtime, x_ff));
+    auto mlp_out = down_proj_->forward(runtime, gated);
     mlp_out = post_feedforward_layernorm_->forward(runtime, mlp_out);
     return detail::run_add(runtime, residual, mlp_out);
 }

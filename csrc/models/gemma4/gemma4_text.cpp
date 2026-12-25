@@ -1,10 +1,8 @@
 #include "gemma4_text.hpp"
-#include "../../execution/submit.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <operator.h>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -119,17 +117,7 @@ Tensor Gemma4TextDecoderLayer::forward(
     // 2. 融合残差加法和前馈层 RMSNorm。residual 保留归一化前的和，供 MoE 和后续残差使用。
     pre_feedforward_layernorm_->forward_inplace(runtime, x_ff, residual);
     auto gate = gate_proj_->forward(runtime, x_ff);
-    infinilm::execution::submit<infini::ops::Gelu>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Gelu::DefaultConfig(runtime.device().type()),
-        gate, std::string("tanh"), gate);
-    {
-        auto up = up_proj_->forward(runtime, x_ff);
-        infinilm::execution::submit<infini::ops::Mul>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Mul::DefaultConfig(runtime.device().type()),
-            gate, up, gate);
-    }
+    gate = detail::run_gated_gelu(runtime, std::move(gate), up_proj_->forward(runtime, x_ff));
     auto mlp_out = down_proj_->forward(runtime, gate);
 
     if (enable_moe_ && moe_) {
@@ -148,8 +136,7 @@ Tensor Gemma4TextDecoderLayer::forward(
     // 3. PLE 门控残差（仅 E2B / E4B）
     if (enable_ple_ && per_layer_input != nullptr) {
         residual = h;
-        auto g_ple = detail::run_gelu_tanh(runtime, per_layer_input_gate_->forward(runtime, h));
-        g_ple = detail::run_mul(runtime, g_ple, *per_layer_input);
+        auto g_ple = detail::run_gated_gelu(runtime, per_layer_input_gate_->forward(runtime, h), *per_layer_input);
         auto p_ple = per_layer_projection_->forward(runtime, g_ple);
         p_ple = post_per_layer_input_norm_->forward(runtime, p_ple);
         h = detail::run_add(runtime, residual, p_ple);
