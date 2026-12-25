@@ -49,6 +49,8 @@ infinilm::runtime::Tensor run_gemm(
     const infinilm::runtime::Tensor &b,
     float alpha = 1.0f);
 
+bool use_fused_kernels(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &x);
+
 infinilm::runtime::Tensor run_gelu_tanh(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &x);

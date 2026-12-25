@@ -16,6 +16,7 @@
 #include <base/pad.h>
 #include <base/relu.h>
 #include <base/rms_norm.h>
+#include <base/rms_norm_rotary_embedding.h>
 #include <base/rotary_embedding.h>
 #include <base/sigmoid.h>
 #include <base/silu.h>
@@ -102,6 +103,13 @@ Tensor run_gemm(Runtime &runtime, const Tensor &a, const Tensor &b, float alpha)
         a, b, std::optional<Tensor>{}, std::optional<float>{alpha},
         std::optional<float>{0.0f}, std::optional<int>{0}, std::optional<int>{0}, out);
     return out;
+}
+
+bool use_fused_kernels(Runtime &runtime, const Tensor &x) {
+    const auto type = runtime.device().type();
+    return (type == Device::Type::kMetax || type == Device::Type::kNvidia || type == Device::Type::kMars)
+        && (x->dtype() == DataType::kBFloat16 || x->dtype() == DataType::kFloat16 || x->dtype() == DataType::kFloat32)
+        && x->is_contiguous();
 }
 
 Tensor run_gelu_tanh(Runtime &runtime, const Tensor &x) {
@@ -404,14 +412,29 @@ Tensor Gemma4Attention::forward(
 
     // 1. Q 投影、RMSNorm 与位置旋转（滑动层常规 RoPE / 全局层 p-RoPE）
     Tensor x_mut = hidden_states;
-    auto q = q_proj_->forward(runtime, x_mut)->view({bsz * seq_len, num_heads_, head_dim_});
-    q = detail::run_rmsnorm_with_weight(runtime, q, q_norm_->weight(), rms_norm_eps_);
-    infinilm::execution::submit<infini::ops::RotaryEmbedding>(
-        runtime, RecordingPolicy::AllowHostReplay,
-        infini::ops::RotaryEmbedding::DefaultConfig(dev_type),
-        pos_ids, q, std::optional<Tensor>{}, cos_sin_cache,
-        static_cast<int64_t>(head_dim_), true, int64_t{0}, false);
-    auto q_bhsd = q->view({bsz, seq_len, num_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
+    // Q/K use the precomputed NeoX table. V only needs RMSNorm and the layout change.
+    auto project_heads = [&](const Tensor &raw, const Tensor &weight, size_t heads, bool rotate) {
+        auto input = raw->view({bsz, seq_len, heads, head_dim_});
+        if (detail::use_fused_kernels(runtime, input) && head_dim_ % 2 == 0 && weight->dtype() == input->dtype()
+            && (!rotate || (pos_ids->is_contiguous() && cos_sin_cache->dtype() == input->dtype()))) {
+            auto out = Tensor::empty(runtime, {bsz, heads, seq_len, head_dim_}, input->dtype());
+            infinilm::execution::submit<infini::ops::RmsNormRotaryEmbedding>(
+                runtime, RecordingPolicy::AllowHostReplay, infini::ops::RmsNormRotaryEmbedding::DefaultConfig(dev_type),
+                input, weight, static_cast<float>(rms_norm_eps_),
+                rotate ? std::optional<Tensor>{pos_ids} : std::nullopt,
+                rotate ? std::optional<Tensor>{cos_sin_cache} : std::nullopt, out);
+            return out;
+        }
+        auto result = detail::run_rmsnorm_with_weight(runtime, input, weight, rms_norm_eps_);
+        if (rotate) {
+            auto flat = result->view({bsz * seq_len, heads, head_dim_});
+            infinilm::execution::submit<infini::ops::RotaryEmbedding>(
+                runtime, RecordingPolicy::AllowHostReplay, infini::ops::RotaryEmbedding::DefaultConfig(dev_type),
+                pos_ids, flat, std::optional<Tensor>{}, cos_sin_cache, static_cast<int64_t>(head_dim_), true, int64_t{0}, false);
+        }
+        return result->permute({0, 2, 1, 3})->contiguous(runtime);
+    };
+    auto q_bhsd = project_heads(q_proj_->forward(runtime, x_mut), q_norm_->weight(), num_heads_, true);
 
     // 2. K / V 计算、KV 跨层共享与 Static KV Cache 读写
     Tensor k_bhsd, v_bhsd;
@@ -426,19 +449,8 @@ Tensor Gemma4Attention::forward(
         auto k_raw = k_proj_->forward(runtime, x_mut);
         auto v_raw = k_eq_v_ ? k_raw : v_proj_->forward(runtime, x_mut);
 
-        auto k = k_raw->view({bsz * seq_len, kv_heads_, head_dim_});
-        k = detail::run_rmsnorm_with_weight(runtime, k, k_norm_->weight(), rms_norm_eps_);
-        infinilm::execution::submit<infini::ops::RotaryEmbedding>(
-            runtime, RecordingPolicy::AllowHostReplay,
-            infini::ops::RotaryEmbedding::DefaultConfig(dev_type),
-            pos_ids, k, std::optional<Tensor>{}, cos_sin_cache,
-            static_cast<int64_t>(head_dim_), true, int64_t{0}, false);
-
-        auto v = v_raw->view({bsz * seq_len, kv_heads_, head_dim_});
-        v = detail::run_rmsnorm_with_weight(runtime, v, v_norm_ones_, rms_norm_eps_);
-
-        k_bhsd = k->view({bsz, seq_len, kv_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
-        v_bhsd = v->view({bsz, seq_len, kv_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
+        k_bhsd = project_heads(k_raw, k_norm_->weight(), kv_heads_, true);
+        v_bhsd = project_heads(v_raw, v_norm_ones_, kv_heads_, false);
 
         const size_t cache_idx = layer_idx_ * 2;
         if (cache_idx + 1 < forward_context.kv_cache_vec.size()) {
