@@ -1343,3 +1343,20 @@ def test_turn_constraints_reach_model_without_changing_caller_history(parser):
         assert (
             "requires at least one real tool call" in required["messages"][0]["content"]
         )
+
+
+@pytest.mark.parametrize("kind", ["image_url", "audio_url", "video_url"])
+def test_media_normalization_preserves_parts_and_text_history(kind):
+    _, server = make_client()
+    part = {"type": kind, kind: {"url": "local-media"}}
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": ["a", {"type": "text", "text": "b"}]},
+        {"role": "user", "content": ["describe", part]},
+    ]
+    original = copy.deepcopy(messages)
+    normalized = server._normalize_messages(messages)
+    assert normalized[0] == messages[0]
+    assert normalized[1]["content"] == "ab"
+    assert normalized[2]["content"] == [{"type": "text", "text": "describe"}, part]
+    assert messages == original

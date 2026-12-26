@@ -296,8 +296,8 @@ class Gemma4Processor(BasicLLMProcessor):
                 ).reshape(1, 1, self.audio_feature_size)
 
         # Transformers 5.x pre-patches images into [B, N, 768] and its chat
-        # template drops OpenAI audio_url placeholders. Use InfiniLM's template
-        # and preprocessing for Gemma4VisionModel's [1, 3, H, W] RGB input.
+        # template expects audio instead of audio_url. Keep the checkpoint
+        # template and preprocess raw [1, 3, H, W] RGB inputs separately.
         self.processor = None
         try:
             _hf_proc = AutoProcessor.from_pretrained(
@@ -362,7 +362,7 @@ class Gemma4Processor(BasicLLMProcessor):
 
     @staticmethod
     def _normalize_raw_audio(item: Any, target_sr: int = 16000) -> torch.Tensor:
-        """统一音频原始输入（(waveform, sr) 元组或 1D/2D Tensor/ndarray）为 16kHz 单声道 [1, N] float32 Tensor。"""
+        """统一音频原始输入（(waveform, sr) 元组或 1D/2D Tensor/ndarray）为目标采样率的单声道 [1, N] float32 Tensor。"""
         if isinstance(item, tuple) and len(item) == 2:
             waveform, sr = item
         else:
@@ -371,16 +371,27 @@ class Gemma4Processor(BasicLLMProcessor):
             waveform = torch.from_numpy(waveform)
         elif not isinstance(waveform, torch.Tensor):
             waveform = torch.as_tensor(waveform)
-        waveform = waveform.to(torch.float32)
+        if int(sr) <= 0 or target_sr <= 0:
+            raise ValueError("Audio sample rates must be positive")
+        if waveform.ndim not in (1, 2) or waveform.numel() == 0:
+            raise ValueError(
+                "Expected nonempty audio with shape [samples] or [channels, samples]"
+            )
+        if not waveform.is_floating_point():
+            info = torch.iinfo(waveform.dtype)
+            waveform = waveform.to(torch.float32) / float(max(abs(info.min), info.max))
+        else:
+            waveform = waveform.to(torch.float32)
         if waveform.ndim == 1:
             waveform = waveform.unsqueeze(0)
         elif waveform.ndim == 2 and waveform.shape[0] > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
+        waveform = waveform.clamp(-1.0, 1.0)
         if int(sr) != target_sr:
             import torchaudio
 
             waveform = torchaudio.functional.resample(waveform, int(sr), target_sr)
-        return waveform
+        return waveform.contiguous()
 
     def _get_audio_mel_basis(self) -> tuple[np.ndarray, np.ndarray]:
         """构造与 HF Gemma4AudioFeatureExtractor 一致的周期 Hann 窗与 HTK Mel 滤波器组。"""
@@ -488,11 +499,39 @@ class Gemma4Processor(BasicLLMProcessor):
             (kwargs.get("chat_template_kwargs") or {}).get("enable_thinking", False)
             or kwargs.get("enable_thinking", False)
         )
-        prompt = _format_gemma4_chat_template(
-            conversation,
-            add_generation_prompt=add_generation_prompt,
-            enable_thinking=enable_thinking,
-        )
+        # Checkpoints differ in how they open the model turn when thinking
+        # is disabled. Preserve that choice without changing the API messages.
+        template = getattr(self.tokenizer, "chat_template", None)
+        if isinstance(template, str) and template:
+            messages = []
+            for message in conversation:
+                content = message.get("content")
+                if isinstance(content, list):
+                    parts = []
+                    for part in content:
+                        if isinstance(part, str):
+                            part = {"type": "text", "text": part}
+                        elif isinstance(part, dict) and part.get("type") == "audio_url":
+                            part = {"type": "audio"}
+                        parts.append(part)
+                    message = {**message, "content": parts}
+                messages.append(message)
+            prompt = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+            )
+            if prompt.startswith("<bos>") and getattr(
+                self.tokenizer, "add_bos_token", False
+            ):
+                prompt = prompt.removeprefix("<bos>")
+        else:
+            prompt = _format_gemma4_chat_template(
+                conversation,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+            )
         if not prompt.startswith("<bos>") and not getattr(
             self.tokenizer, "add_bos_token", False
         ):

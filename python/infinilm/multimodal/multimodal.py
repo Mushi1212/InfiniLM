@@ -100,45 +100,8 @@ def _decode_audio_generic(source, fmt=None):
     return waveform, int(sample_rate)
 
 
-def _standardize_audio_waveform(waveform, sample_rate: int, target_sr: int = 16000):
-    """按 Gemma 4 标准预处理音频：float32 归一化到 [-1, 1] → 转单声道（取均值）→ 重采样至 16 kHz。"""
-    import numpy as np
-    import torch
-
-    if isinstance(waveform, np.ndarray):
-        orig_dtype = waveform.dtype
-        wav = torch.from_numpy(waveform)
-        if np.issubdtype(orig_dtype, np.integer):
-            info = np.iinfo(orig_dtype)
-            wav = wav.to(torch.float32) / float(max(abs(info.min), info.max))
-        else:
-            wav = wav.to(torch.float32)
-    elif isinstance(waveform, torch.Tensor):
-        if not waveform.is_floating_point():
-            info = torch.iinfo(waveform.dtype)
-            wav = waveform.to(torch.float32) / float(max(abs(info.min), info.max))
-        else:
-            wav = waveform.to(torch.float32)
-    else:
-        wav = torch.as_tensor(waveform, dtype=torch.float32)
-
-    if wav.ndim == 1:
-        wav = wav.unsqueeze(0)
-    elif wav.ndim == 2 and wav.shape[0] > 1:
-        wav = wav.mean(dim=0, keepdim=True)
-
-    wav = wav.clamp(-1.0, 1.0)
-    sr = int(sample_rate)
-    if sr != target_sr and wav.shape[-1] > 0:
-        import torchaudio
-
-        wav = torchaudio.functional.resample(wav, sr, target_sr)
-        sr = target_sr
-    return wav.contiguous(), sr
-
-
 def _load_audio(audio_url):
-    """加载本地路径、预解码元组/数组或 data:audio base64 音频输入，统一标准化为 16 kHz 单声道 float32。"""
+    """Decode audio without imposing a model-specific sample rate or channel layout."""
     if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
         try:
             header, encoded = audio_url.split(",", 1)
@@ -156,18 +119,10 @@ def _load_audio(audio_url):
         else:
             fmt = header.split(";", 1)[0].split("/", 1)[-1] or None
             wav, sr = _decode_audio_generic(BytesIO(audio_data), fmt=fmt)
-        return _standardize_audio_waveform(wav, sr, target_sr=16000), audio_id
-
-    if isinstance(audio_url, tuple) and len(audio_url) == 2:
-        wav, sr = audio_url
-        return _standardize_audio_waveform(
-            wav, sr, target_sr=16000
-        ), f"preloaded_audio:{id(audio_url)}"
+        return (wav, sr), audio_id
 
     if not isinstance(audio_url, str):
-        return _standardize_audio_waveform(
-            audio_url, 16000, target_sr=16000
-        ), f"preloaded_audio:{id(audio_url)}"
+        return audio_url, f"preloaded_audio:{id(audio_url)}"
 
     with open(audio_url, "rb") as f:
         head = f.read(4)
@@ -176,7 +131,7 @@ def _load_audio(audio_url):
             wav, sr = _load_wav_bytes(f.read())
     else:
         wav, sr = _decode_audio_generic(audio_url)
-    return _standardize_audio_waveform(wav, sr, target_sr=16000), audio_url
+    return (wav, sr), audio_url
 
 
 def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
