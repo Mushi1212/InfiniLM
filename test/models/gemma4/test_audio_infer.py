@@ -205,7 +205,7 @@ def _hf_ref_audio_encode(
                     if not (
                         qp < t_out
                         and 0 <= kp < t_out
-                        and -max_future <= qp - kp <= max_past
+                        and (0 <= qp - kp < max_past or 0 < kp - qp < max_future)
                     ):
                         mask[b, qi, kj] = inv_logit
         probs = F.softmax(attn + mask[None], dim=-1)

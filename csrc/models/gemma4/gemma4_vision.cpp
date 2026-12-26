@@ -1,7 +1,6 @@
 #include "gemma4_vision.hpp"
 #include "../../execution/submit.hpp"
 #include <base/embedding.h>
-#include <base/rotary_embedding.h>
 #include <base/softmax.h>
 #include <cmath>
 #include <cstdint>
@@ -22,33 +21,18 @@ using infinilm::weights::Weight;
 
 namespace {
 
-// 对齐 HF apply_multidimensional_rope（2D axial）：前半维按 x 旋转、后半维按 y 旋转后拼接
-Tensor apply_axial_2d_rope(Runtime &runtime,
-                           const Tensor &t, // [N, H, head_dim]
-                           const Tensor &x_ids,
-                           const Tensor &y_ids,
-                           const Tensor &cos_sin_cache) {
-    const size_t n = t->size(0);
-    const size_t h = t->size(1);
-    const size_t hd = t->size(2);
-    const size_t half = hd / 2;
-    const auto dev_type = runtime.device().type();
-
-    auto t_x = t->narrow({{2, 0, half}})->contiguous(runtime);
-    auto t_y = t->narrow({{2, half, half}})->contiguous(runtime);
-
-    infinilm::execution::submit<infini::ops::RotaryEmbedding>(
-        runtime, RecordingPolicy::AllowHostReplay,
-        infini::ops::RotaryEmbedding::DefaultConfig(dev_type),
-        x_ids, t_x, std::optional<Tensor>{}, cos_sin_cache,
-        static_cast<int64_t>(half), true, int64_t{0}, false);
-    infinilm::execution::submit<infini::ops::RotaryEmbedding>(
-        runtime, RecordingPolicy::AllowHostReplay,
-        infini::ops::RotaryEmbedding::DefaultConfig(dev_type),
-        y_ids, t_y, std::optional<Tensor>{}, cos_sin_cache,
-        static_cast<int64_t>(half), true, int64_t{0}, false);
-
-    return detail::run_cat(runtime, {t_x, t_y}, 2)->view({n, h, hd});
+// Within each axis rotate (a, b) to (-b, a). The sine table carries
+// the sign so both products round to the model dtype before addition.
+Tensor apply_axial_2d_rope(Runtime &runtime, const Tensor &t,
+                           const Tensor &cos, const Tensor &signed_sin) {
+    const auto dim = t->size(2);
+    auto axes = t->view({t->size(0) * t->size(1) * 2, 2, dim / 4});
+    auto swapped = detail::run_cat(runtime, {axes->narrow({{1, 1, 1}})->contiguous(runtime), axes->narrow({{1, 0, 1}})->contiguous(runtime)}, 1)->view(t->shape());
+    auto broadcast = [&](const Tensor &table) {
+        return table->as_strided(t->shape(), {static_cast<ptrdiff_t>(dim), 0, 1});
+    };
+    return detail::run_add(runtime, detail::run_mul(runtime, t, broadcast(cos)),
+                           detail::run_mul(runtime, swapped, broadcast(signed_sin)));
 }
 
 } // namespace
@@ -85,9 +69,7 @@ Gemma4VisionEncoderLayer::Gemma4VisionEncoderLayer(Runtime &runtime,
 
 Tensor Gemma4VisionEncoderLayer::forward(Runtime &runtime,
                                          const Tensor &hidden_states, // [N, H]
-                                         const Tensor &x_ids,
-                                         const Tensor &y_ids,
-                                         const Tensor &axial_cos_sin_cache) const {
+                                         const Tensor &cos, const Tensor &signed_sin) const {
     const size_t n = hidden_states->size(0);
     const size_t ng = num_heads_ / kv_heads_;
     const auto dev_type = runtime.device().type();
@@ -98,11 +80,11 @@ Tensor Gemma4VisionEncoderLayer::forward(Runtime &runtime,
 
     auto q = q_proj_->forward(runtime, x)->view({n, num_heads_, head_dim_});
     q = detail::run_rmsnorm_with_weight(runtime, q, q_norm_->weight(), rms_norm_eps_);
-    q = apply_axial_2d_rope(runtime, q, x_ids, y_ids, axial_cos_sin_cache);
+    q = apply_axial_2d_rope(runtime, q, cos, signed_sin);
 
     auto k = k_proj_->forward(runtime, x)->view({n, kv_heads_, head_dim_});
     k = detail::run_rmsnorm_with_weight(runtime, k, k_norm_->weight(), rms_norm_eps_);
-    k = apply_axial_2d_rope(runtime, k, x_ids, y_ids, axial_cos_sin_cache);
+    k = apply_axial_2d_rope(runtime, k, cos, signed_sin);
 
     auto v = v_proj_->forward(runtime, x)->view({n, kv_heads_, head_dim_});
     v = detail::run_rmsnorm_with_weight(runtime, v, v_norm_ones_, rms_norm_eps_);
@@ -164,7 +146,7 @@ Gemma4VisionModel::Gemma4VisionModel(Runtime &runtime,
 
     neg_half_buf_ = detail::make_filled_tensor(runtime, {1}, dtype, -0.5);
     two_buf_ = detail::make_filled_tensor(runtime, {1}, dtype, 2.0);
-    neg_one_f32_buf_ = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, -1.0);
+    neg_one_buf_ = detail::make_filled_tensor(runtime, {1}, dtype, -1.0);
 
     // 预计算 1D Axial RoPE 表（spatial_dim = head_dim / 2，theta = cfg.rope_theta = 100.0）
     Gemma4RopeParams axial_rp;
@@ -296,16 +278,31 @@ Tensor Gemma4VisionModel::forward(Runtime &runtime,
         y_ids, pos_y_table, y_emb);
     hidden = detail::run_add(runtime, hidden, detail::run_add(runtime, x_emb, y_emb));
 
+    // Share the two spatial phase tables across all vision layers.
+    const size_t quarter = cfg_.head_dim / 4;
+    auto phases = [&](const Tensor &ids) {
+        auto table = Tensor::empty(runtime, {N, 2 * quarter}, dtype_);
+        infinilm::execution::submit<infini::ops::Embedding>(
+            runtime, RecordingPolicy::DeviceOnly, infini::ops::Embedding::DefaultConfig(dev_type),
+            ids, axial_cos_sin_cache_, table);
+        return std::make_pair(table->narrow({{1, 0, quarter}})->contiguous(runtime),
+                              table->narrow({{1, quarter, quarter}})->contiguous(runtime));
+    };
+    auto [cx, sx] = phases(x_ids);
+    auto [cy, sy] = phases(y_ids);
+    auto cos = detail::run_cat(runtime, {cx, cx, cy, cy}, 1);
+    auto signed_sin = detail::run_cat(runtime, {detail::run_mul_scalar_buf(runtime, sx, neg_one_buf_), sx, detail::run_mul_scalar_buf(runtime, sy, neg_one_buf_), sy}, 1);
+
     // 3. Vision Transformer Encoder Layers
     for (const auto &layer : layers_) {
-        hidden = layer->forward(runtime, hidden, x_ids, y_ids, axial_cos_sin_cache_);
+        hidden = layer->forward(runtime, hidden, cos, signed_sin);
     }
 
     // 4. Gemma4VisionPooler（FP32 空间 k*k 平均池化 + sqrt(hidden_size) 缩放）
     const size_t k = cfg_.pooling_kernel_size;
     auto hidden_f32 = detail::run_cast(runtime, hidden, DataType::kFloat32);
     const float root_h = std::sqrt(static_cast<float>(cfg_.hidden_size));
-    Tensor pooled_f32;
+    auto pooled_f32 = hidden_f32;
     if (k > 1 && (h_p % k == 0) && (w_p % k == 0)) {
         const size_t out_h = h_p / k;
         const size_t out_w = w_p / k;
@@ -317,25 +314,22 @@ Tensor Gemma4VisionModel::forward(Runtime &runtime,
                                      ->contiguous(runtime)
                                      ->view({k * k, out_len * cfg_.hidden_size});
         auto weights = detail::make_filled_tensor(runtime, {1, k * k}, DataType::kFloat32, w_val);
-        pooled_f32 = detail::run_gemm(runtime, weights, patches_by_offset, root_h)
-                         ->view({out_len, cfg_.hidden_size});
-    } else {
-        auto scale_buf = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, static_cast<double>(root_h));
-        pooled_f32 = detail::run_mul_scalar_buf(runtime, hidden_f32, scale_buf);
+        auto mean = detail::run_gemm(runtime, weights, patches_by_offset, 1.0f)
+                        ->view({out_len, cfg_.hidden_size});
+        // Gemma4VisionPooler rounds the mean before applying sqrt(hidden_size).
+        pooled_f32 = detail::run_cast(runtime, detail::run_cast(runtime, mean, dtype_), DataType::kFloat32);
     }
+    auto scale_buf = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, root_h);
+    auto pooled = detail::run_cast(runtime, detail::run_mul_scalar_buf(runtime, pooled_f32, scale_buf), dtype_);
 
-    // 5. 可选 FP32 输出标准化（31B/26B-A4B standardize=true）
     if (cfg_.standardize) {
-        const size_t out_len = pooled_f32->size(0);
-        auto bias_f32 = detail::run_cast(runtime, std_bias_.tensor(), DataType::kFloat32);
-        auto scale_f32 = detail::run_cast(runtime, std_scale_.tensor(), DataType::kFloat32);
-        auto neg_bias = detail::run_mul_scalar_buf(runtime, bias_f32, neg_one_f32_buf_);
+        const size_t out_len = pooled->size(0);
+        auto neg_bias = detail::run_mul_scalar_buf(runtime, std_bias_.tensor(), neg_one_buf_);
         auto neg_bias_bcast = neg_bias->as_strided({out_len, cfg_.hidden_size}, {0, 1});
-        auto scale_bcast = scale_f32->as_strided({out_len, cfg_.hidden_size}, {0, 1});
-        pooled_f32 = detail::run_mul(runtime, detail::run_add(runtime, pooled_f32, neg_bias_bcast), scale_bcast);
+        auto scale_bcast = std_scale_.tensor()->as_strided({out_len, cfg_.hidden_size}, {0, 1});
+        pooled = detail::run_mul(runtime, detail::run_add(runtime, pooled, neg_bias_bcast), scale_bcast);
     }
-
-    return detail::run_cast(runtime, pooled_f32, dtype_);
+    return pooled;
 }
 
 } // namespace infinilm::models::gemma4

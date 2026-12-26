@@ -110,7 +110,7 @@ def _hf_ref_vision_encode(
     pos_table = weights["model.vision_tower.patch_embedder.position_embedding_table"]
     x_ids = torch.arange(w_p, dtype=torch.long).repeat(h_p)
     y_ids = torch.arange(h_p, dtype=torch.long).repeat_interleave(w_p)
-    h = h + F.embedding(x_ids, pos_table[0]) + F.embedding(y_ids, pos_table[1])
+    h = h + (F.embedding(x_ids, pos_table[0]) + F.embedding(y_ids, pos_table[1]))
 
     vh = int(vc["hidden_size"])
     nh = int(vc["num_attention_heads"])
@@ -175,14 +175,11 @@ def _hf_ref_vision_encode(
     for r in range(h_p):
         for c in range(w_p):
             w_pool[(r // ks) * ow + (c // ks), r * w_p + c] = 1.0 / (ks * ks)
-    pooled = (w_pool @ h.float()) * math.sqrt(vh)
+    pooled = (w_pool @ h.float()).to(h.dtype) * math.sqrt(vh)
     if vc.get("standardize", False):
-        pooled = (pooled - weights["model.vision_tower.std_bias"].float()) * weights[
+        pooled = (pooled - weights["model.vision_tower.std_bias"]) * weights[
             "model.vision_tower.std_scale"
-        ].float()
-    pooled = pooled.to(
-        weights["model.vision_tower.patch_embedder.input_proj.weight"].dtype
-    )
+        ]
 
     # Gemma4MultimodalEmbedder (embed_vision)
     normed = _rms_norm(pooled, None, eps)
@@ -379,6 +376,27 @@ class TestGemma4ImageInfer(unittest.TestCase):
         self.assertEqual(len(rgba_pvs), 1)
         self.assertEqual(rgba_pvs[0].shape[1], 3)
         self.assertEqual(len(rgba_tgts), 1)
+
+    def test_tensor_resize_and_pooling_grid(self) -> None:
+        proc = make_processor()
+        proc.patch_size = 2
+        proc.pooling_kernel_size = 2
+        proc.vision_soft_tokens_per_image = 16
+        # The ideal height is just under 12. Rounding before flooring would
+        # add a complete pooling row and change the number of soft tokens.
+        data = torch.arange(11 * 20 * 3, dtype=torch.uint8).reshape(11, 20, 3)
+        pixels, sizes = proc._preprocess_images_fallback(
+            [Image.fromarray(data.numpy())]
+        )
+        self.assertEqual(sizes[0].tolist(), [4, 10])
+        resized = F.interpolate(
+            data.permute(2, 0, 1)[None],
+            size=(8, 20),
+            mode="bicubic",
+            align_corners=False,
+            antialias=True,
+        )
+        self.assertTrue(torch.equal(pixels[0], (resized.float() / 255).to(proc.dtype)))
 
     def test_multi_image_soft_token_spans(self) -> None:
         proc = make_processor()

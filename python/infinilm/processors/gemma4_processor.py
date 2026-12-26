@@ -336,22 +336,26 @@ class Gemma4Processor(BasicLLMProcessor):
             w, h = img.size
             target_px = max_patches * (self.patch_size**2)
             scale = math.sqrt(target_px / max(1, w * h))
-            new_h = max(side_unit, (int(round(h * scale)) // side_unit) * side_unit)
-            new_w = max(side_unit, (int(round(w * scale)) // side_unit) * side_unit)
-            while (new_h // self.patch_size) * (new_w // self.patch_size) > max_patches:
-                if new_h >= new_w and new_h > side_unit:
-                    new_h -= side_unit
-                elif new_w > side_unit:
-                    new_w -= side_unit
-                else:
-                    break
+            # Fit whole pooling cells before quantizing either image dimension.
+            rows = int(h * scale / side_unit)
+            cols = int(w * scale / side_unit)
+            if not rows:
+                rows, cols = 1, min(w // h, self.vision_soft_tokens_per_image)
+            elif not cols:
+                rows, cols = min(h // w, self.vision_soft_tokens_per_image), 1
+            new_h, new_w = rows * side_unit, cols * side_unit
 
-            from PIL import Image
-
-            resized = img.resize((new_w, new_h), resample=Image.Resampling.BICUBIC)
-            arr = np.asarray(resized, dtype=np.float32) / 255.0  # [H, W, 3]
-            arr = torch.from_numpy(arr).permute(2, 0, 1).to(self.dtype)  # [3, H, W]
-            pixel_values_list.append(arr.unsqueeze(0))
+            # Match the tensor image processor's uint8 bicubic rounding.
+            pixels = torch.from_numpy(np.array(img)).permute(2, 0, 1).unsqueeze(0)
+            if (h, w) != (new_h, new_w):
+                pixels = torch.nn.functional.interpolate(
+                    pixels,
+                    size=(new_h, new_w),
+                    mode="bicubic",
+                    align_corners=False,
+                    antialias=True,
+                )
+            pixel_values_list.append((pixels.float() / 255.0).to(self.dtype))
             tgt_sizes_list.append(
                 torch.tensor(
                     [new_h // self.patch_size, new_w // self.patch_size],

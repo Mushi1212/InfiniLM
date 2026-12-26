@@ -204,16 +204,18 @@ Tensor Gemma4AudioAttention::forward(Runtime &runtime,
     attn = detail::run_mul_scalar_buf(runtime, attn, softcap_f32_buf_);
 
     // 7. 局部滑动窗口与越界掩码（对齐 HF Gemma4AudioModel._convert_4d_mask_to_blocked_5d）
-    // Key j corresponds to block_start + j - max_past. Valid columns for
-    // query i are [i, i + max_past + max_future], clipped to the real input.
+    // HF sliding_window_mask_function uses strict distance bounds. Column j
+    // has distance i + max_past - j from query i. A zero right window
+    // still allows the current key through the left side of the mask.
+    const auto upper = static_cast<int64_t>(max_past_ + std::max<size_t>(1, max_future_));
     auto invalid = detail::make_filled_tensor(runtime, {num_blocks, chunk_size_, context_size_}, DataType::kFloat32, invalid_logit_);
     auto left = Tensor::empty(runtime, invalid->shape(), DataType::kFloat32);
     infinilm::execution::submit<infini::ops::Tril>(
         runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
-        invalid, int64_t{-1}, left);
+        invalid, int64_t{0}, left);
     infinilm::execution::submit<infini::ops::Triu>(
         runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
-        invalid, static_cast<int64_t>(max_past_ + max_future_ + 1), invalid);
+        invalid, upper, invalid);
     auto mask_dev = detail::run_add(runtime, left, invalid);
     auto exclude = [&](const Tensor &slice) {
         infinilm::execution::submit<infini::ops::Fill>(

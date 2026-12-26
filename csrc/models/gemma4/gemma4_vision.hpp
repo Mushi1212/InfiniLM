@@ -26,9 +26,8 @@ public:
     infinilm::runtime::Tensor forward(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &hidden_states,
-        const infinilm::runtime::Tensor &x_ids,
-        const infinilm::runtime::Tensor &y_ids,
-        const infinilm::runtime::Tensor &axial_cos_sin_cache) const;
+        const infinilm::runtime::Tensor &cos,
+        const infinilm::runtime::Tensor &signed_sin) const;
 
 private:
     size_t num_heads_{12};
@@ -84,7 +83,7 @@ private:
 
     infinilm::runtime::Tensor neg_half_buf_;
     infinilm::runtime::Tensor two_buf_;
-    infinilm::runtime::Tensor neg_one_f32_buf_;
+    infinilm::runtime::Tensor neg_one_buf_;
     infinilm::runtime::Tensor axial_cos_sin_cache_;
 };
 
