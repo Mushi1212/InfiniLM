@@ -15,7 +15,12 @@ import wave
 import numpy as np
 import torch
 import torch.nn.functional as F
-from gemma4_test_utils import audit_inference, make_processor, resolve_device
+from gemma4_test_utils import (
+    audit_inference,
+    make_processor,
+    resolve_device,
+    truth_dir_path,
+)
 from infinilm.multimodal.multimodal import (
     has_multimodal_inputs,
     resolve_multimodal_inputs,
@@ -400,6 +405,19 @@ def _hf_ref_gemma4_audio_text_logits(
 
 
 class TestGemma4AudioInfer(unittest.TestCase):
+    def test_audio_dispatch_preserves_rate_and_channels(self) -> None:
+        from infinilm.multimodal.multimodal import _load_audio
+
+        stereo = np.array([[-32768, 16384], [0, 16384]], dtype=np.int16)
+        item, _ = _load_audio((stereo, 8000))
+        self.assertIs(item[0], stereo)
+        self.assertEqual(item[1], 8000)
+        normalize = make_processor()._normalize_raw_audio
+        torch.testing.assert_close(normalize(item, 8000), torch.tensor([[-0.5, 0.5]]))
+        for invalid in [(stereo, 0), np.zeros((1, 1, 2)), np.array([])]:
+            with self.assertRaises(ValueError):
+                normalize(invalid)
+
     def test_audio_resolution_and_mel_extraction(self) -> None:
         msgs = [
             {
@@ -482,7 +500,7 @@ class TestGemma4AudioInfer(unittest.TestCase):
         # 1. 验证 E2B / E4B 变长音频（T=12 -> 3 soft tokens, T=20 -> 5 soft tokens）全量 logits 与 HF 对齐
         for name in ("e2b", "e4b"):
             with self.subTest(model=name):
-                mdir = f"/data/gemma4_mini_truth/{name}"
+                mdir = str(truth_dir_path() / name)
                 with open(f"{mdir}/config.json", "r", encoding="utf-8") as f:
                     cfg = json.load(f)
                 weights = load_file(f"{mdir}/model.safetensors", device="cpu")
@@ -565,7 +583,7 @@ class TestGemma4AudioInfer(unittest.TestCase):
                 del engine
 
         # 2. 验证 31B 严格隔离（无 audio 权重且收到 audio_features 显式拒绝）
-        mdir = "/data/gemma4_mini_truth/31b"
+        mdir = str(truth_dir_path() / "31b")
         engine = InferEngine(
             mdir,
             device=core.device(device, 0),
@@ -611,7 +629,8 @@ import infinilm._core as core
 from infinilm.cache import StaticKVCacheConfig
 from infinilm.distributed import DistConfig
 from infinilm.infer_engine import InferEngine
-mdir = "/data/gemma4_mini_truth/e2b"
+import os
+mdir = os.path.join(os.getenv("GEMMA4_MINI_TRUTH", "/data/gemma4_mini_truth"), "e2b")
 cfg = json.load(open(f"{mdir}/config.json"))
 aud_tok = int(cfg["audio_token_id"])
 engine = InferEngine(mdir, device=core.device(sys.argv[1], 0), distributed_config=DistConfig(1),

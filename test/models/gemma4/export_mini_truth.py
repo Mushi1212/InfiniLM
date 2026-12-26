@@ -231,7 +231,7 @@ def build_mini_weights(cfg: dict, seed: int = 42) -> dict[str, torch.Tensor]:
         )
         weights[
             "model.audio_tower.subsample_conv_projection.input_proj_linear.weight"
-        ] = rand((ah, ah))
+        ] = rand((ah, (c0 // 4) * c1))
         weights["model.audio_tower.output_proj.weight"] = rand((ap, ah))
         weights["model.audio_tower.output_proj.bias"] = torch.zeros((ap,), dtype=dtype)
         for i in range(ac["num_hidden_layers"]):
@@ -384,14 +384,14 @@ def forward_text_reference(
         v_exp = v.repeat_interleave(rep, dim=1)
 
         # Causal + optional sliding window mask, scaling=1.0
-        scores = torch.matmul(q.float(), k_exp.float().transpose(-2, -1))
+        scores = torch.matmul(q, k_exp.transpose(-2, -1))
         idx = torch.arange(seq_len)
         causal = idx[:, None] >= idx[None, :]
         if is_sliding:
             w = tc["sliding_window"]
             causal = causal & ((idx[:, None] - idx[None, :]) < w)
         scores = scores.masked_fill(~causal[None, None, :, :], float("-inf"))
-        attn_probs = F.softmax(scores, dim=-1).to(q.dtype)
+        attn_probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
         attn_out = (
             torch.matmul(attn_probs, v_exp)
             .transpose(1, 2)
@@ -474,7 +474,7 @@ def forward_text_reference(
     logits = F.linear(normed, embed_w)
     cap = float(tc.get("final_logit_softcapping", 0.0) or 0.0)
     if cap > 0.0:
-        logits = (torch.tanh(logits.float() / cap) * cap).to(logits.dtype)
+        logits = torch.tanh(logits / cap) * cap
     return layer_outputs, logits
 
 
@@ -495,7 +495,7 @@ def main() -> None:
         save_file(weights, str(mdir / "model.safetensors"))
         layer_outs, logits = forward_text_reference(cfg, weights, input_ids)
         v0, i0 = torch.topk(logits[0, -1].float(), 2)
-        first_tok = int(i0[0].item())
+        first_tok = int(logits[0, -1].argmax().item())
         decode_tokens = [first_tok]
         decode_top2 = [
             [int(i0[0].item()), int(i0[1].item())]
@@ -508,7 +508,7 @@ def main() -> None:
             cur_ids = torch.cat([cur_ids, nxt], dim=1)
             _, step_logits = forward_text_reference(cfg, weights, cur_ids)
             vs, is_ = torch.topk(step_logits[0, -1].float(), 2)
-            t_best = int(is_[0].item())
+            t_best = int(step_logits[0, -1].argmax().item())
             decode_tokens.append(t_best)
             decode_top2.append(
                 [int(is_[0].item()), int(is_[1].item())]

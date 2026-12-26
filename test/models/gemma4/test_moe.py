@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from gemma4_test_utils import audit_inference, resolve_device
+from gemma4_test_utils import audit_inference, resolve_device, truth_dir_path
 from safetensors import safe_open
 
 
@@ -166,11 +167,11 @@ def _expected_26b_a4b_keys_from_config(cfg: dict) -> set[str]:
 class TestGemma4MoE(unittest.TestCase):
     def test_official_26b_a4b_config_and_index_contract(self) -> None:
         """无卡静态校验：官方 26B-A4B config.json + model.safetensors.index.json 零缺失/零多余键。"""
-        meta_dir = Path("/tmp/gemma4_26b_meta")
+        meta_dir = Path(os.getenv("GEMMA4_MOE_META", "/tmp/gemma4_26b_meta"))
         cfg_path = meta_dir / "config.json"
         idx_path = meta_dir / "model.safetensors.index.json"
         if not (cfg_path.exists() and idx_path.exists()):
-            self.skipTest("/tmp/gemma4_26b_meta metadata not present")
+            self.skipTest(f"{meta_dir} metadata not present")
 
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         tc = cfg["text_config"]
@@ -209,9 +210,9 @@ class TestGemma4MoE(unittest.TestCase):
         self.assertEqual(set(remapped.keys()), official_keys)
 
     def test_26b_a4b_packed_3d_expert_weights(self) -> None:
-        mdir = Path("/data/gemma4_mini_truth/26b_a4b")
+        mdir = truth_dir_path() / "26b_a4b"
         if not mdir.exists():
-            self.skipTest("/data/gemma4_mini_truth/26b_a4b not generated")
+            self.skipTest(f"{mdir} not generated")
 
         cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
         tc = cfg["text_config"]
@@ -310,9 +311,9 @@ class TestGemma4MoE(unittest.TestCase):
 
         device = resolve_device(core)
 
-        mdir = Path("/data/gemma4_mini_truth/26b_a4b")
+        mdir = truth_dir_path() / "26b_a4b"
         if not mdir.exists():
-            self.skipTest("/data/gemma4_mini_truth/26b_a4b not generated")
+            self.skipTest(f"{mdir} not generated")
 
         truth = torch.load(
             mdir / "reference_truth.pt", map_location="cpu", weights_only=False
@@ -376,7 +377,7 @@ class TestGemma4MoE(unittest.TestCase):
             "from infinilm.distributed import DistConfig\n"
             "from infinilm.infer_engine import InferEngine\n"
             "from safetensors.torch import load_file\n"
-            "mdir = '/data/gemma4_mini_truth/26b_a4b'\n"
+            f"mdir = {str(truth_dir_path() / '26b_a4b')!r}\n"
             "truth = torch.load(mdir + '/reference_truth.pt', map_location='cpu', weights_only=False)\n"
             "weights = load_file(mdir + '/model.safetensors', device='cpu')\n"
             "engine = InferEngine(mdir, device=core.device(sys.argv[1], 0), distributed_config=DistConfig(1), "

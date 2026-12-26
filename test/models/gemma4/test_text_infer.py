@@ -4,15 +4,58 @@ from __future__ import annotations
 
 import os
 import unittest
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 import torch
-from gemma4_test_utils import assert_no_cpu_fallback, make_processor, resolve_device
+from gemma4_test_utils import (
+    assert_no_cpu_fallback,
+    make_processor,
+    resolve_device,
+    truth_dir_path,
+)
 from safetensors.torch import load_file
 
 
 class TestGemma4TextInfer(unittest.TestCase):
+    def test_checkpoint_generation_prompt(self) -> None:
+        proc = make_processor()
+        proc.tokenizer.chat_template = "checkpoint"
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    "listen",
+                    {"type": "audio_url", "audio_url": {"url": "a.wav"}},
+                ],
+            }
+        ]
+        for suffix in ("", "<|channel>thought\n<channel|>"):
+            expected = (
+                "<bos><|turn>user\nlisten<|audio|><turn|>\n<|turn>model\n" + suffix
+            )
+            proc.tokenizer.apply_chat_template.return_value = expected
+            self.assertEqual(
+                proc.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                ),
+                expected,
+            )
+            proc.tokenizer.apply_chat_template.assert_called_with(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "listen"},
+                            {"type": "audio"},
+                        ],
+                    }
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        self.assertEqual(messages[0]["content"][1]["type"], "audio_url")
+
     def test_chat_template_bos(self) -> None:
         messages = [{"role": "user", "content": "Hello"}]
         for auto_bos in (False, True):
@@ -26,6 +69,13 @@ class TestGemma4TextInfer(unittest.TestCase):
                 proc.tokenizer.encode.assert_called_once_with(
                     prompt, add_special_tokens=True
                 )
+
+    def test_mars_device_roundtrip(self) -> None:
+        from infinilm._core import device
+
+        target = device("mars:1")
+        self.assertEqual(str(device._from_underlying(target._underlying)), "mars:1")
+        self.assertNotEqual(target, device("metax:1"))
 
     def test_device_selection(self) -> None:
         core = Mock()
@@ -72,9 +122,9 @@ class TestGemma4TextInfer(unittest.TestCase):
                         assert_no_cpu_fallback(bad, device)
 
     def test_reference_truth_artifacts_valid(self) -> None:
-        truth_dir = Path("/data/gemma4_mini_truth")
+        truth_dir = truth_dir_path()
         if not truth_dir.exists():
-            self.skipTest("/data/gemma4_mini_truth not generated")
+            self.skipTest(f"{truth_dir} not generated")
         for name in ("e2b", "e4b", "31b"):
             truth = torch.load(
                 truth_dir / name / "reference_truth.pt",
@@ -100,7 +150,7 @@ class TestGemma4TextInfer(unittest.TestCase):
 
         for name in ("e2b", "e4b", "31b"):
             with self.subTest(model=name):
-                mdir = f"/data/gemma4_mini_truth/{name}"
+                mdir = str(truth_dir_path() / name)
                 truth = torch.load(
                     f"{mdir}/reference_truth.pt", map_location="cpu", weights_only=False
                 )

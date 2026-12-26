@@ -68,7 +68,7 @@ def _mini_audio_config() -> dict:
         "output_proj_dims": 64,
         "residual_weight": 0.5,
         "rms_norm_eps": 1e-6,
-        "subsampling_conv_channels": [8, 4],
+        "subsampling_conv_channels": [32, 4],
         "use_clipped_linears": True,
     }
 

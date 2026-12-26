@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import unittest
-from pathlib import Path
 
+from gemma4_test_utils import truth_dir_path
 from safetensors import safe_open
 
 
@@ -81,9 +81,9 @@ def expected_text_keys(cfg: dict) -> set[str]:
 
 class TestGemma4Checkpoint(unittest.TestCase):
     def test_all_four_mini_checkpoints(self) -> None:
-        truth_dir = Path("/data/gemma4_mini_truth")
+        truth_dir = truth_dir_path()
         if not truth_dir.exists():
-            self.skipTest("/data/gemma4_mini_truth not generated")
+            self.skipTest(f"{truth_dir} not generated")
 
         for name in ("e2b", "e4b", "31b", "26b_a4b"):
             with self.subTest(model=name):

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import unittest
-from pathlib import Path
 
+from gemma4_test_utils import truth_dir_path
 from mini_configs import get_mini_configs
 
 
@@ -54,9 +54,9 @@ class TestGemma4Config(unittest.TestCase):
         self.assertNotIn("audio_config", moe)
 
     def test_exported_mini_configs_match(self) -> None:
-        truth_dir = Path("/data/gemma4_mini_truth")
+        truth_dir = truth_dir_path()
         if not truth_dir.exists():
-            self.skipTest("/data/gemma4_mini_truth not generated")
+            self.skipTest(f"{truth_dir} not generated")
         for name in ("e2b", "e4b", "31b", "26b_a4b"):
             cfg = json.loads(
                 (truth_dir / name / "config.json").read_text(encoding="utf-8")

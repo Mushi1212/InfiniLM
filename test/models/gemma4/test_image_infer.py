@@ -13,7 +13,12 @@ import unittest
 
 import torch
 import torch.nn.functional as F
-from gemma4_test_utils import audit_inference, make_processor, resolve_device
+from gemma4_test_utils import (
+    audit_inference,
+    make_processor,
+    resolve_device,
+    truth_dir_path,
+)
 from infinilm.multimodal.multimodal import (
     has_multimodal_inputs,
     resolve_multimodal_inputs,
@@ -424,7 +429,7 @@ class TestGemma4ImageInfer(unittest.TestCase):
 
         for name in ("e2b", "e4b", "31b"):
             with self.subTest(model=name):
-                mdir = f"/data/gemma4_mini_truth/{name}"
+                mdir = str(truth_dir_path() / name)
                 with open(f"{mdir}/config.json", "r", encoding="utf-8") as f:
                     cfg = json.load(f)
                 weights = load_file(f"{mdir}/model.safetensors", device="cpu")
@@ -582,7 +587,8 @@ import infinilm._core as core
 from infinilm.cache import StaticKVCacheConfig
 from infinilm.distributed import DistConfig
 from infinilm.infer_engine import InferEngine
-mdir = "/data/gemma4_mini_truth/e2b"
+import os
+mdir = os.path.join(os.getenv("GEMMA4_MINI_TRUTH", "/data/gemma4_mini_truth"), "e2b")
 cfg = json.load(open(f"{mdir}/config.json"))
 img_tok = int(cfg["image_token_id"])
 engine = InferEngine(mdir, device=core.device(sys.argv[1], 0), distributed_config=DistConfig(1),
@@ -620,12 +626,10 @@ engine.forward(
 
         sys.path.insert(0, os.path.dirname(__file__))
         base_weights = load_file(
-            "/data/gemma4_mini_truth/31b/model.safetensors", device="cpu"
+            truth_dir_path() / "31b/model.safetensors", device="cpu"
         )
         w_f32 = {k: v.float() for k, v in base_weights.items()}
-        with open(
-            "/data/gemma4_mini_truth/31b/config.json", "r", encoding="utf-8"
-        ) as f:
+        with open(truth_dir_path() / "31b/config.json", "r", encoding="utf-8") as f:
             cfg = json.load(f)
         cfg["dtype"] = "float32"
         cfg["text_config"]["dtype"] = "float32"

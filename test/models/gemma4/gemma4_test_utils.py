@@ -13,6 +13,10 @@ from unittest.mock import Mock, patch
 from mini_configs import get_mini_configs
 
 
+def truth_dir_path() -> Path:
+    return Path(os.getenv("GEMMA4_MINI_TRUTH", "/data/gemma4_mini_truth"))
+
+
 def make_processor(model="e2b", *, add_bos_token=False):
     from infinilm.processors.processor import get_processor_class
 
