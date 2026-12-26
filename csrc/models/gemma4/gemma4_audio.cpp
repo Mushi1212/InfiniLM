@@ -1,7 +1,10 @@
 #include "gemma4_audio.hpp"
 #include "../../execution/submit.hpp"
 #include <algorithm>
+#include <base/fill.h>
 #include <base/softmax.h>
+#include <base/tril.h>
+#include <base/triu.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -116,8 +119,7 @@ Gemma4AudioAttention::Gemma4AudioAttention(Runtime &runtime,
     per_dim_scale_ = bind_weight("per_dim_scale", Weight(runtime, {head_dim_}, dtype));
 
     // 默认初始化（per_dim_scale=0 -> softplus(0)=log(2)），process_weights_after_loading 会用真实权重刷新
-    std::vector<float> init_scale(head_dim_, static_cast<float>(q_scale_ * std::log(2.0)));
-    q_scale_vec_f32_ = detail::copy_f32_to_device(runtime, init_scale, {1, 1, head_dim_}, DataType::kFloat32);
+    q_scale_vec_f32_ = detail::make_filled_tensor(runtime, {1, 1, head_dim_}, DataType::kFloat32, q_scale_ * std::log(2.0));
     k_scale_f32_buf_ = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, k_scale_);
     softcap_inv_f32_buf_ = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, 1.0 / softcap_);
     softcap_f32_buf_ = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, softcap_);
@@ -202,23 +204,35 @@ Tensor Gemma4AudioAttention::forward(Runtime &runtime,
     attn = detail::run_mul_scalar_buf(runtime, attn, softcap_f32_buf_);
 
     // 7. 局部滑动窗口与越界掩码（对齐 HF Gemma4AudioModel._convert_4d_mask_to_blocked_5d）
-    std::vector<float> mask_host(num_blocks * chunk_size_ * context_size_, 0.0f);
+    // Key j corresponds to block_start + j - max_past. Valid columns for
+    // query i are [i, i + max_past + max_future], clipped to the real input.
+    auto invalid = detail::make_filled_tensor(runtime, {num_blocks, chunk_size_, context_size_}, DataType::kFloat32, invalid_logit_);
+    auto left = Tensor::empty(runtime, invalid->shape(), DataType::kFloat32);
+    infinilm::execution::submit<infini::ops::Tril>(
+        runtime, RecordingPolicy::DeviceOnly, infini::ops::Tril::DefaultConfig(dev_type),
+        invalid, int64_t{-1}, left);
+    infinilm::execution::submit<infini::ops::Triu>(
+        runtime, RecordingPolicy::DeviceOnly, infini::ops::Triu::DefaultConfig(dev_type),
+        invalid, static_cast<int64_t>(max_past_ + max_future_ + 1), invalid);
+    auto mask_dev = detail::run_add(runtime, left, invalid);
+    auto exclude = [&](const Tensor &slice) {
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, RecordingPolicy::DeviceOnly, infini::ops::Fill::DefaultConfig(dev_type),
+            slice, static_cast<double>(invalid_logit_), slice);
+    };
     for (size_t b = 0; b < num_blocks; ++b) {
-        for (size_t i = 0; i < chunk_size_; ++i) {
-            const int64_t q_pos = static_cast<int64_t>(b * chunk_size_ + i);
-            for (size_t j = 0; j < context_size_; ++j) {
-                const int64_t k_pos = static_cast<int64_t>(b * chunk_size_ + j) - static_cast<int64_t>(max_past_);
-                const bool q_valid = (q_pos < static_cast<int64_t>(seq_len));
-                const bool k_valid = (k_pos >= 0 && k_pos < static_cast<int64_t>(seq_len));
-                const int64_t diff = q_pos - k_pos;
-                const bool in_win = (diff >= -static_cast<int64_t>(max_future_)) && (diff <= static_cast<int64_t>(max_past_));
-                if (!(q_valid && k_valid && in_win)) {
-                    mask_host[(b * chunk_size_ + i) * context_size_ + j] = static_cast<float>(invalid_logit_);
-                }
-            }
+        const size_t start = b * chunk_size_;
+        if (start < max_past_) {
+            exclude(mask_dev->narrow({{0, b, 1}, {2, 0, max_past_ - start}}));
+        }
+        const size_t end = seq_len - start + max_past_;
+        if (end < context_size_) {
+            exclude(mask_dev->narrow({{0, b, 1}, {2, end, context_size_ - end}}));
         }
     }
-    auto mask_dev = detail::copy_f32_to_device(runtime, mask_host, {1, num_blocks, chunk_size_, context_size_}, DataType::kFloat32);
+    if (pad_q != 0) {
+        exclude(mask_dev->narrow({{0, num_blocks - 1, 1}, {1, chunk_size_ - pad_q, pad_q}}));
+    }
     auto mask_bcast = mask_dev->as_strided(
         {num_heads_, num_blocks, chunk_size_, context_size_},
         {0, static_cast<ptrdiff_t>(chunk_size_ * context_size_), static_cast<ptrdiff_t>(context_size_), 1});
@@ -289,7 +303,7 @@ Gemma4AudioModel::Gemma4AudioModel(Runtime &runtime,
     sub_norm1_w_ = bind_weight("subsample_conv_projection.layer1.norm.weight", Weight(runtime, {c1}, dtype));
     input_proj_linear_ = bind_child(
         "subsample_conv_projection.input_proj_linear",
-        std::make_shared<ReplicatedLinear>(runtime, h, h, false, dtype));
+        std::make_shared<ReplicatedLinear>(runtime, (c0 / 4) * c1, h, false, dtype));
     output_proj_ = bind_child(
         "output_proj",
         std::make_shared<ReplicatedLinear>(runtime, h, cfg.output_proj_dims, true, dtype));
@@ -337,6 +351,10 @@ Tensor Gemma4AudioModel::forward(Runtime &runtime, const Tensor &audio_features)
         throw std::invalid_argument("Gemma4AudioModel: audio_features must have shape [T, M] or [1, T, M]");
     }
 
+    if (!feat->size(2) || !feat->size(3)) {
+        throw std::invalid_argument("Gemma4 expected nonempty audio features");
+    }
+
     // 1. SubSample Conv2D Layer 0: Conv2d(3x3, s=2, p=1) -> LayerNorm -> ReLU
     auto x = detail::run_conv2d(runtime, feat, sub_conv0_w_.tensor(), {2, 2}, {1, 1}, {1, 1}, 1);
     x = x->permute({0, 2, 3, 1})->contiguous(runtime);
@@ -351,6 +369,9 @@ Tensor Gemma4AudioModel::forward(Runtime &runtime, const Tensor &audio_features)
 
     const size_t t_out = x->size(1);
     const size_t feat_dim = x->size(2) * x->size(3);
+    if (feat_dim != (cfg_.subsampling_conv_channels[0] / 4) * cfg_.subsampling_conv_channels[1]) {
+        throw std::invalid_argument("Gemma4 audio feature width does not match the subsampling projection");
+    }
     auto h = x->contiguous(runtime)->view({t_out, feat_dim});
     h = input_proj_linear_->forward(runtime, h); // [T_out, H]
 

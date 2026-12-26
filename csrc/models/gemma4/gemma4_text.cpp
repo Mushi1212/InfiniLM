@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -29,29 +28,11 @@ size_t read_past_len(Runtime &runtime, const std::optional<Tensor> &past_seq_len
     if (t->numel() == 0) {
         return 0;
     }
-    if (t->dtype() == DataType::kInt32) {
-        int32_t val = 0;
-        if (t->device().type() == Device::Type::kCpu) {
-            std::memcpy(&val, t->data(), sizeof(val));
-        } else if (t->device() == runtime.device()) {
-            runtime.memcpyD2H(&val, t->data(), sizeof(val));
-        } else {
-            throw std::invalid_argument("Gemma4TextModel: past_sequence_lengths on unexpected device");
-        }
-        return val > 0 ? static_cast<size_t>(val) : 0;
+    const auto lengths = detail::read_int_tensor_host(runtime, t);
+    if (lengths.front() < 0 || !std::all_of(lengths.begin(), lengths.end(), [&](int64_t len) { return len == lengths.front(); })) {
+        throw std::invalid_argument("Gemma4 static KV requires uniform nonnegative past lengths");
     }
-    if (t->dtype() == DataType::kInt64) {
-        int64_t val = 0;
-        if (t->device().type() == Device::Type::kCpu) {
-            std::memcpy(&val, t->data(), sizeof(val));
-        } else if (t->device() == runtime.device()) {
-            runtime.memcpyD2H(&val, t->data(), sizeof(val));
-        } else {
-            throw std::invalid_argument("Gemma4TextModel: past_sequence_lengths on unexpected device");
-        }
-        return val > 0 ? static_cast<size_t>(val) : 0;
-    }
-    throw std::invalid_argument("Gemma4TextModel: unsupported past_sequence_lengths dtype");
+    return static_cast<size_t>(lengths.front());
 }
 
 } // namespace
@@ -112,10 +93,9 @@ Tensor Gemma4TextDecoderLayer::forward(
     auto attn_out = self_attn_->forward(
         runtime, x, pos_ids, cos_sin_cache, shared_kv_states, past_len, forward_context, vision_ranges);
     attn_out = post_attention_layernorm_->forward(runtime, attn_out);
-    auto x_ff = std::move(attn_out);
-
-    // 2. 融合残差加法和前馈层 RMSNorm。residual 保留归一化前的和，供 MoE 和后续残差使用。
-    pre_feedforward_layernorm_->forward_inplace(runtime, x_ff, residual);
+    // Round the residual to the model dtype before computing the RMS statistic.
+    residual = detail::run_add(runtime, residual, attn_out);
+    auto x_ff = pre_feedforward_layernorm_->forward(runtime, residual);
     auto gate = gate_proj_->forward(runtime, x_ff);
     gate = detail::run_gated_gelu(runtime, std::move(gate), up_proj_->forward(runtime, x_ff));
     auto mlp_out = down_proj_->forward(runtime, gate);
@@ -147,7 +127,7 @@ Gemma4TextModel::Gemma4TextModel(Runtime &runtime,
     embed_tokens_ = bind_child("embed_tokens", std::make_shared<Embedding>(runtime, cfg.vocab_size, cfg.hidden_size, std::nullopt, dtype));
     norm_ = bind_child("norm", std::make_shared<RMSNorm>(runtime, cfg.hidden_size, cfg.rms_norm_eps, dtype));
 
-    const size_t cache_pos = std::min<size_t>(cfg.max_position_embeddings, 8192);
+    const size_t cache_pos = cfg.max_position_embeddings;
     sliding_cos_sin_cache_ = detail::build_cos_sin_cache(runtime, cache_pos, cfg.head_dim, cfg.rope_sliding, dtype);
     full_cos_sin_cache_ = detail::build_cos_sin_cache(runtime, cache_pos, cfg.global_head_dim, cfg.rope_full, dtype);
     embed_scale_buf_ = detail::make_filled_tensor(runtime, {1}, dtype, std::sqrt(static_cast<double>(cfg.hidden_size)));
@@ -207,10 +187,35 @@ Tensor Gemma4TextModel::forward_from_embeds(
     const size_t seq_len = hidden->size(1);
     const size_t past_len = read_past_len(runtime, input.past_sequence_lengths);
 
+    if (past_len > cfg_.max_position_embeddings || seq_len > cfg_.max_position_embeddings - past_len) {
+        throw std::out_of_range("Gemma4 sequence exceeds max_position_embeddings");
+    }
+
     // 构造扁平 pos_ids [bsz * seq_len]（Decode 阶段必须加上 past_len 位置偏移）
     Tensor pos_ids;
     if (input.position_ids.has_value()) {
-        pos_ids = input.position_ids.value()->view({bsz * seq_len});
+        const auto &positions = input.position_ids.value();
+        if (positions->numel() != bsz * seq_len) {
+            throw std::invalid_argument("Gemma4 expected one position per token");
+        }
+        if (positions->device() != runtime.device() && positions->device().type() != Device::Type::kCpu) {
+            throw std::invalid_argument("Gemma4 position_ids on unexpected device");
+        }
+        auto flat = positions->view({bsz * seq_len});
+        auto indices = detail::read_int_tensor_host(runtime, flat);
+        for (auto index : indices) {
+            if (index < 0 || static_cast<size_t>(index) >= cfg_.max_position_embeddings) {
+                throw std::out_of_range("Gemma4 position outside the rotary cache");
+            }
+        }
+        if (flat->device().type() == Device::Type::kCpu) {
+            auto host = Tensor::from_blob(indices.data(), {indices.size()}, DataType::kInt64, flat->device());
+            pos_ids = Tensor::empty(runtime, host->shape(), DataType::kInt64);
+            pos_ids->copy_from(runtime, host);
+            runtime.syncStream();
+        } else {
+            pos_ids = detail::run_cast(runtime, flat, DataType::kInt64);
+        }
     } else {
         std::vector<int64_t> pos_host(bsz * seq_len);
         for (size_t b = 0; b < bsz; ++b) {

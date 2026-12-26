@@ -3,8 +3,8 @@
 #include "../../global_state/global_state.hpp"
 #include "../models_registry.hpp"
 #include <base/copy.h>
+#include <base/fill.h>
 #include <base/logit_softcap.h>
-#include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -13,43 +13,10 @@ namespace infinilm::models::gemma4 {
 
 using infinilm::execution::RecordingPolicy;
 using infinilm::runtime::DataType;
-using infinilm::runtime::Device;
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
 
 namespace {
-
-// 控制面读取 int64/int32 整数张量（用于占位符边界与 token ID 扫描，严禁用于浮点张量计算）
-std::vector<int64_t> read_int_tensor_host(Runtime &runtime, const Tensor &t) {
-    const size_t n = t->numel();
-    std::vector<int64_t> out(n, 0);
-    if (n == 0) {
-        return out;
-    }
-    if (t->dtype() == DataType::kInt64) {
-        if (t->device().type() == Device::Type::kCpu) {
-            std::memcpy(out.data(), t->data(), n * sizeof(int64_t));
-        } else {
-            runtime.memcpyD2H(out.data(), t->data(), n * sizeof(int64_t));
-            runtime.syncStream();
-        }
-        return out;
-    }
-    if (t->dtype() == DataType::kInt32) {
-        std::vector<int32_t> tmp(n, 0);
-        if (t->device().type() == Device::Type::kCpu) {
-            std::memcpy(tmp.data(), t->data(), n * sizeof(int32_t));
-        } else {
-            runtime.memcpyD2H(tmp.data(), t->data(), n * sizeof(int32_t));
-            runtime.syncStream();
-        }
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = static_cast<int64_t>(tmp[i]);
-        }
-        return out;
-    }
-    throw std::invalid_argument("Gemma4Model: expected int32/int64 tensor for control-plane metadata");
-}
 
 std::vector<std::pair<size_t, size_t>> find_contiguous_spans(
     const std::vector<int64_t> &ids, size_t row_offset, size_t seq_len, int64_t target_id) {
@@ -119,17 +86,19 @@ Tensor Gemma4Model::forward(const infinilm::InfinilmModel::Input &input,
     const size_t text_hidden = cfg_.text.hidden_size;
 
     // 1. 控制面解析多模态占位符并将多模态位置临时替换为 pad_token_id=0（对齐 HF PLE 语义）
-    auto host_ids = read_int_tensor_host(runtime, ids);
-    std::vector<int64_t> llm_host_ids = host_ids;
-    for (auto &tok : llm_host_ids) {
-        if (tok == cfg_.image_token_id || tok == cfg_.audio_token_id || tok == cfg_.video_token_id) {
-            tok = 0; // pad_token_id
+    const auto host_ids = detail::read_int_tensor_host(runtime, ids->contiguous(runtime));
+    auto llm_ids = Tensor::empty(runtime, ids->shape(), ids->dtype());
+    llm_ids->copy_from(runtime, ids);
+    for (size_t row = 0; row < bsz; ++row) {
+        for (auto token : {cfg_.image_token_id, cfg_.audio_token_id, cfg_.video_token_id}) {
+            for (auto [start, end] : find_contiguous_spans(host_ids, row * seq_len, seq_len, token)) {
+                auto span = llm_ids->narrow({{0, row, 1}, {1, start, end - start}});
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, RecordingPolicy::DeviceOnly, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+                    span, 0.0, span);
+            }
         }
     }
-    const Device cpu_dev(Device::Type::kCpu, 0);
-    auto llm_ids = Tensor::empty(runtime, ids->shape(), DataType::kInt64);
-    llm_ids->copy_from(runtime, Tensor::from_blob(llm_host_ids.data(), ids->shape(), DataType::kInt64, cpu_dev));
-    runtime.syncStream();
 
     auto hidden = language_model_->embed_tokens_scaled(runtime, llm_ids);
 
@@ -153,7 +122,7 @@ Tensor Gemma4Model::forward(const infinilm::InfinilmModel::Input &input,
             }
             std::optional<std::pair<size_t, size_t>> tgt_hw;
             if (input.tgt_sizes.has_value() && i < input.tgt_sizes->size()) {
-                auto hw = read_int_tensor_host(runtime, (*input.tgt_sizes)[i]);
+                auto hw = detail::read_int_tensor_host(runtime, (*input.tgt_sizes)[i]);
                 if (hw.size() >= 2 && hw[0] > 0 && hw[1] > 0) {
                     tgt_hw = std::make_pair(static_cast<size_t>(hw[0]), static_cast<size_t>(hw[1]));
                 }
@@ -166,7 +135,7 @@ Tensor Gemma4Model::forward(const infinilm::InfinilmModel::Input &input,
             size_t st = 0;
             size_t en = 0;
             if (input.image_bound.has_value() && i < input.image_bound->size()) {
-                auto bnd = read_int_tensor_host(runtime, (*input.image_bound)[i]);
+                auto bnd = detail::read_int_tensor_host(runtime, (*input.image_bound)[i]);
                 if (bnd.size() < 2) {
                     throw std::invalid_argument("Gemma4Model: invalid image_bound tensor");
                 }
@@ -219,7 +188,7 @@ Tensor Gemma4Model::forward(const infinilm::InfinilmModel::Input &input,
             size_t st = 0;
             size_t en = 0;
             if (input.audio_bound.has_value() && i < input.audio_bound->size()) {
-                auto bnd = read_int_tensor_host(runtime, (*input.audio_bound)[i]);
+                auto bnd = detail::read_int_tensor_host(runtime, (*input.audio_bound)[i]);
                 if (bnd.size() < 2) {
                     throw std::invalid_argument("Gemma4Model: invalid audio_bound tensor");
                 }

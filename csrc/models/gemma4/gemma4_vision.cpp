@@ -171,7 +171,7 @@ Gemma4VisionModel::Gemma4VisionModel(Runtime &runtime,
     axial_rp.rope_type = "default";
     axial_rp.rope_theta = cfg.rope_theta;
     axial_rp.partial_rotary_factor = 1.0;
-    const size_t max_grid = std::min<size_t>(cfg.position_embedding_size, 1024);
+    const size_t max_grid = cfg.position_embedding_size;
     axial_cos_sin_cache_ = detail::build_cos_sin_cache(runtime, max_grid, cfg.head_dim / 2, axial_rp, dtype);
 }
 
@@ -248,6 +248,10 @@ Tensor Gemma4VisionModel::forward(Runtime &runtime,
         throw std::invalid_argument("Gemma4VisionModel: unsupported pixel_values ndim/shape");
     }
 
+    if (!h_p || !w_p || h_p > cfg_.position_embedding_size || w_p > cfg_.position_embedding_size
+        || patches->size(0) / h_p != w_p || patches->size(0) % h_p != 0) {
+        throw std::invalid_argument("Gemma4 invalid patch grid or position outside the vision table");
+    }
     const size_t N = h_p * w_p;
     if (patches->dtype() != dtype_) {
         patches = detail::run_cast(runtime, patches, dtype_);
@@ -307,15 +311,14 @@ Tensor Gemma4VisionModel::forward(Runtime &runtime,
         const size_t out_w = w_p / k;
         const size_t out_len = out_h * out_w;
         const float w_val = 1.0f / static_cast<float>(k * k);
-        std::vector<float> pool_w(out_len * N, 0.0f);
-        for (size_t r = 0; r < h_p; ++r) {
-            for (size_t c = 0; c < w_p; ++c) {
-                const size_t bin = (r / k) * out_w + (c / k);
-                pool_w[bin * N + (r * w_p + c)] = w_val;
-            }
-        }
-        auto pool_w_dev = detail::copy_f32_to_device(runtime, pool_w, {out_len, N}, DataType::kFloat32);
-        pooled_f32 = detail::run_gemm(runtime, pool_w_dev, hidden_f32, root_h);
+        // Group patch offsets along K, keeping each output bin in raster order.
+        auto patches_by_offset = hidden_f32->view({out_h, k, out_w, k, cfg_.hidden_size})
+                                     ->permute({1, 3, 0, 2, 4})
+                                     ->contiguous(runtime)
+                                     ->view({k * k, out_len * cfg_.hidden_size});
+        auto weights = detail::make_filled_tensor(runtime, {1, k * k}, DataType::kFloat32, w_val);
+        pooled_f32 = detail::run_gemm(runtime, weights, patches_by_offset, root_h)
+                         ->view({out_len, cfg_.hidden_size});
     } else {
         auto scale_buf = detail::make_filled_tensor(runtime, {1}, DataType::kFloat32, static_cast<double>(root_h));
         pooled_f32 = detail::run_mul_scalar_buf(runtime, hidden_f32, scale_buf);

@@ -21,6 +21,8 @@ namespace infinilm::models::gemma4 {
 
 namespace detail {
 
+std::vector<int64_t> read_int_tensor_host(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &t);
+
 // 设备侧基础算子封装（全程驻留目标加速设备，严禁 operator-level CPU fallback）
 infinilm::runtime::Tensor make_filled_tensor(
     infinilm::runtime::Runtime &runtime,

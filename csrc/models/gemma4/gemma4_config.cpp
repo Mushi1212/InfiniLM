@@ -99,12 +99,23 @@ Gemma4Config Gemma4Config::from_model_config(const std::shared_ptr<infinilm::con
         throw std::invalid_argument("Gemma4 text_config requires layer_types array matching num_hidden_layers");
     }
     out.text.layer_types = tc["layer_types"].get<std::vector<std::string>>();
+    if (!out.text.max_position_embeddings || !out.text.sliding_window || !out.text.num_attention_heads
+        || out.text.num_kv_shared_layers >= out.text.num_hidden_layers) {
+        throw std::invalid_argument("Gemma4 invalid context, attention heads or shared KV layer count");
+    }
+    for (size_t i = 0; i < out.text.num_hidden_layers; ++i) {
+        const auto &type = out.text.layer_types[i];
+        const auto heads = out.text.layer_kv_heads(i);
+        if ((type != "sliding_attention" && type != "full_attention") || !heads || out.text.num_attention_heads % heads) {
+            throw std::invalid_argument("Gemma4 invalid layer type or attention head grouping");
+        }
+    }
     if (tc.contains("rope_parameters")) {
         out.text.rope_sliding = parse_rope_params(tc["rope_parameters"], "sliding_attention", 10000.0, 1.0);
         out.text.rope_full = parse_rope_params(tc["rope_parameters"], "full_attention", 1000000.0, 0.25);
     }
 
-    if (out.text.enable_moe_block && (out.text.num_experts == 0 || out.text.top_k_experts == 0 || out.text.moe_intermediate_size == 0)) {
+    if (out.text.enable_moe_block && (out.text.num_experts == 0 || out.text.top_k_experts == 0 || out.text.top_k_experts > out.text.num_experts || out.text.moe_intermediate_size == 0)) {
         throw std::invalid_argument("Gemma4 MoE enabled but num_experts/top_k_experts/moe_intermediate_size invalid");
     }
 
@@ -124,6 +135,10 @@ Gemma4Config Gemma4Config::from_model_config(const std::shared_ptr<infinilm::con
         out.vision.rms_norm_eps = vc.value("rms_norm_eps", 1e-6);
         out.vision.use_clipped_linears = vc.value("use_clipped_linears", false);
         out.vision.standardize = vc.value("standardize", false);
+        if (!out.vision.patch_size || !out.vision.pooling_kernel_size || !out.vision.position_embedding_size
+            || !out.vision.head_dim || out.vision.head_dim % 4 || !out.vision.num_attention_heads) {
+            throw std::invalid_argument("Gemma4 invalid vision grid or axial rotary geometry");
+        }
         if (vc.contains("rope_parameters") && vc["rope_parameters"].is_object()) {
             out.vision.rope_theta = vc["rope_parameters"].value("rope_theta", 100.0);
         }
@@ -141,6 +156,11 @@ Gemma4Config Gemma4Config::from_model_config(const std::shared_ptr<infinilm::con
             out.audio.subsampling_conv_channels = ac["subsampling_conv_channels"].get<std::vector<size_t>>();
         }
         out.audio.attention_chunk_size = ac.value("attention_chunk_size", size_t(12));
+        if (!out.audio.num_attention_heads || !out.audio.hidden_size || out.audio.hidden_size % out.audio.num_attention_heads
+            || !out.audio.attention_chunk_size || out.audio.subsampling_conv_channels.size() != 2
+            || out.audio.subsampling_conv_channels[0] < 4 || !out.audio.subsampling_conv_channels[1]) {
+            throw std::invalid_argument("Gemma4 invalid audio attention or subsampling geometry");
+        }
         out.audio.attention_context_left = ac.value("attention_context_left", size_t(13));
         out.audio.attention_context_right = ac.value("attention_context_right", size_t(0));
         out.audio.attention_logit_cap = ac.value("attention_logit_cap", 50.0);

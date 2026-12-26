@@ -48,6 +48,41 @@ using infinilm::weights::Weight;
 
 namespace detail {
 
+// 控制面读取 int64/int32 整数张量（用于占位符边界与 token ID 扫描，严禁用于浮点张量计算）
+std::vector<int64_t> read_int_tensor_host(Runtime &runtime, const Tensor &t) {
+    if (!t->is_contiguous() || (t->device().type() != Device::Type::kCpu && t->device() != runtime.device())) {
+        throw std::invalid_argument("Gemma4 expected contiguous metadata on CPU or the model device");
+    }
+    const size_t n = t->numel();
+    std::vector<int64_t> out(n, 0);
+    if (n == 0) {
+        return out;
+    }
+    if (t->dtype() == DataType::kInt64) {
+        if (t->device().type() == Device::Type::kCpu) {
+            std::memcpy(out.data(), t->data(), n * sizeof(int64_t));
+        } else {
+            runtime.memcpyD2H(out.data(), t->data(), n * sizeof(int64_t));
+            runtime.syncStream();
+        }
+        return out;
+    }
+    if (t->dtype() == DataType::kInt32) {
+        std::vector<int32_t> tmp(n, 0);
+        if (t->device().type() == Device::Type::kCpu) {
+            std::memcpy(tmp.data(), t->data(), n * sizeof(int32_t));
+        } else {
+            runtime.memcpyD2H(tmp.data(), t->data(), n * sizeof(int32_t));
+            runtime.syncStream();
+        }
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = static_cast<int64_t>(tmp[i]);
+        }
+        return out;
+    }
+    throw std::invalid_argument("Gemma4Model: expected int32/int64 tensor for control-plane metadata");
+}
+
 Tensor make_filled_tensor(Runtime &runtime, const Shape &shape, DataType dtype, double value) {
     auto t = Tensor::empty(runtime, shape, dtype);
     infinilm::execution::submit<infini::ops::Fill>(
@@ -72,6 +107,10 @@ Tensor copy_f32_to_device(Runtime &runtime, const std::vector<float> &data,
 
 Tensor build_cos_sin_cache(Runtime &runtime, size_t max_pos, size_t head_dim,
                            const Gemma4RopeParams &rp, DataType dtype) {
+    if (max_pos == 0 || head_dim == 0 || head_dim % 2 != 0 || !(rp.rope_theta > 0)
+        || !(rp.partial_rotary_factor >= 0 && rp.partial_rotary_factor <= 1)) {
+        throw std::invalid_argument("Gemma4 invalid rotary embedding configuration");
+    }
     const size_t half = head_dim / 2;
     size_t rope_angles = half;
     if (rp.rope_type == "proportional") {
@@ -84,15 +123,23 @@ Tensor build_cos_sin_cache(Runtime &runtime, size_t max_pos, size_t head_dim,
         inv_freq[i] = 1.0f / std::pow(static_cast<float>(rp.rope_theta), 2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
     }
 
-    std::vector<float> combined_f32(max_pos * head_dim);
-    for (size_t pos = 0; pos < max_pos; ++pos) {
-        for (size_t d = 0; d < half; ++d) {
-            const float angle = static_cast<float>(pos) * inv_freq[d];
-            combined_f32[pos * head_dim + d] = std::cos(angle);
-            combined_f32[pos * head_dim + half + d] = std::sin(angle);
+    // Bound temporary FP32 storage independently of the configured context.
+    auto cache = Tensor::empty(runtime, {max_pos, head_dim}, dtype);
+    const size_t chunk = std::min<size_t>(8192, max_pos);
+    std::vector<float> values(chunk * head_dim);
+    for (size_t start = 0; start < max_pos; start += chunk) {
+        const size_t rows = std::min(chunk, max_pos - start);
+        for (size_t row = 0; row < rows; ++row) {
+            for (size_t d = 0; d < half; ++d) {
+                const float angle = static_cast<float>(start + row) * inv_freq[d];
+                values[row * head_dim + d] = std::cos(angle);
+                values[row * head_dim + half + d] = std::sin(angle);
+            }
         }
+        auto block = copy_f32_to_device(runtime, values, {rows, head_dim}, dtype);
+        cache->narrow({{0, start, rows}})->copy_from(runtime, block);
     }
-    return copy_f32_to_device(runtime, combined_f32, {max_pos, head_dim}, dtype);
+    return cache;
 }
 
 Tensor run_gemm(Runtime &runtime, const Tensor &a, const Tensor &b, float alpha) {
